@@ -107,16 +107,25 @@ def _extract_usage(response: Any) -> dict[str, int]:
     return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
 
-def _is_rate_limit_error(exc: Exception) -> bool:
+def _is_retryable_model_error(exc: Exception) -> bool:
     text = str(exc).lower()
-    return "429" in text or "resource_exhausted" in text or "rate limit" in text or "quota" in text
+    return (
+        "429" in text
+        or "resource_exhausted" in text
+        or "rate limit" in text
+        or "quota" in text
+    )
+
+
+def _is_model_unavailable_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "404" in text or "not_found" in text or "no longer available" in text
 
 
 def build_default_llm(model_name: str | None = None) -> ChatGoogleGenerativeAI:
     return ChatGoogleGenerativeAI(
         model=model_name or settings.gemini_model,
         google_api_key=settings.gemini_api_key,
-        temperature=0,
     )
 
 
@@ -135,7 +144,10 @@ async def _invoke_with_retry(
             return resp, active_model_name
         except Exception as exc:
             last_err = exc
-            if not _is_rate_limit_error(exc):
+            if _is_model_unavailable_error(exc) and fallback_bound is not None:
+                resp = await fallback_bound.ainvoke(messages)
+                return resp, settings.gemini_fallback_model
+            if not _is_retryable_model_error(exc):
                 raise
             delay = (1.5 * (2**attempt)) + random.uniform(0.1, 0.5)
             await asyncio.sleep(delay)

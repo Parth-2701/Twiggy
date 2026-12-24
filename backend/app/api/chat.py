@@ -30,6 +30,12 @@ def _sse_event(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def _flatten_error_message(exc: BaseException) -> str:
+    if isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        return _flatten_error_message(exc.exceptions[0])
+    return str(exc)
+
+
 def _derive_mcp_url(request: Request) -> str:
     if settings.mcp_base_url:
         return settings.mcp_base_url
@@ -113,7 +119,7 @@ async def chat_with_genie(
             except PermissionError as exc:
                 queue.put_nowait(("error", {"code": "FORBIDDEN", "message": str(exc)}))
             except Exception as exc:
-                queue.put_nowait(("error", {"code": "AGENT_ERROR", "message": str(exc)}))
+                queue.put_nowait(("error", {"code": "AGENT_ERROR", "message": _flatten_error_message(exc)}))
             finally:
                 queue.put_nowait(None)
 
