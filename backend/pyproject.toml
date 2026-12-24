@@ -13,6 +13,10 @@ dependencies = [
     "uvicorn[standard]>=0.34.0",
     "pyjwt>=2.10.0",
     "pwdlib[argon2]>=0.2.1",
+    "mcp>=1.8.0",
+    "langgraph>=0.3.0",
+    "langchain-core>=0.3.0",
+    "langchain-google-genai>=2.1.0",
 ]
 
 [project.optional-dependencies]

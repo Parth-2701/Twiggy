@@ -28,9 +28,14 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60 * 24 * 7
 
-    # Gemini (free tier only; unused in Phase 1)
+    # Gemini (free tier only)
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
+    gemini_fallback_model: str = "gemini-2.0-flash"
+
+    # MCP transport
+    mcp_base_url: str = "http://localhost:8000/mcp"
+    allowed_hosts: str = "localhost,127.0.0.1,testserver"
 
     # Commerce & safety rules
     order_confirmation_ttl_seconds: int = 300

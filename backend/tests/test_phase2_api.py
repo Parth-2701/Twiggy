@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.database.connection import Base, build_engine, get_db
 from app.database.models import Dish, Order, OrderConfirmation, Restaurant
-from app.main import app
+from app.main import create_app
 from app.services.order_service import advance_order_status
 from app.services.policy_engine import is_within_open_hours
 from data.seed import seed_database
@@ -32,11 +32,12 @@ def env(tmp_path: Path):
         with testing_session() as session:
             yield session
 
-    app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(app) as client:
+    test_app = create_app()
+    test_app.dependency_overrides[get_db] = _override_get_db
+    with TestClient(test_app) as client:
         yield client, testing_session
 
-    app.dependency_overrides.clear()
+    test_app.dependency_overrides.clear()
     eng.dispose()
 
 
