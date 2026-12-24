@@ -1,0 +1,291 @@
+from __future__ import annotations
+
+import re
+from datetime import datetime, time
+from typing import Any, Iterable
+from zoneinfo import ZoneInfo
+
+from app.config import settings
+from app.database.models import Dish, Restaurant, User
+
+IST = ZoneInfo("Asia/Kolkata")
+
+SUPPORTED_DIETS = ("veg", "jain", "eggetarian", "nonveg")
+SUPPORTED_CITIES = ("Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune")
+
+_CITY_ALIASES: dict[str, str] = {
+    "bengaluru": "Bengaluru",
+    "bangalore": "Bengaluru",
+    "blr": "Bengaluru",
+    "mumbai": "Mumbai",
+    "bombay": "Mumbai",
+    "bom": "Mumbai",
+    "delhi": "Delhi",
+    "new delhi": "Delhi",
+    "ncr": "Delhi",
+    "del": "Delhi",
+    "hyderabad": "Hyderabad",
+    "hyd": "Hyderabad",
+    "chennai": "Chennai",
+    "madras": "Chennai",
+    "maa": "Chennai",
+    "pune": "Pune",
+    "poona": "Pune",
+    "pnq": "Pune",
+}
+
+_ALLERGEN_SYNONYMS: dict[str, str] = {
+    "peanut": "peanut",
+    "peanuts": "peanut",
+    "groundnut": "peanut",
+    "groundnuts": "peanut",
+    "dairy": "dairy",
+    "milk": "dairy",
+    "lactose": "dairy",
+    "cheese": "dairy",
+    "butter": "dairy",
+    "cream": "dairy",
+    "ghee": "dairy",
+    "paneer": "dairy",
+    "egg": "egg",
+    "eggs": "egg",
+    "gluten": "gluten",
+    "wheat": "gluten",
+    "shellfish": "shellfish",
+    "prawn": "shellfish",
+    "prawns": "shellfish",
+    "shrimp": "shellfish",
+    "crab": "shellfish",
+    "crustacean": "shellfish",
+    "crustaceans": "shellfish",
+    "soy": "soy",
+    "soya": "soy",
+    "soybean": "soy",
+    "soybeans": "soy",
+    "tree_nut": "tree_nut",
+    "tree nut": "tree_nut",
+    "tree nuts": "tree_nut",
+    "tree-nut": "tree_nut",
+    "tree-nuts": "tree_nut",
+    "treenut": "tree_nut",
+    "treenuts": "tree_nut",
+    "cashew": "tree_nut",
+    "cashews": "tree_nut",
+    "almond": "tree_nut",
+    "almonds": "tree_nut",
+    "walnut": "tree_nut",
+    "walnuts": "tree_nut",
+    "pistachio": "tree_nut",
+    "pistachios": "tree_nut",
+}
+
+_OPEN_HOURS_RE = re.compile(r"^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$")
+
+
+class PolicyError(Exception):
+    """Domain safety or business-rule error shared across REST and MCP layers."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        http_status: int = 400,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.http_status = http_status
+        self.details = details or {}
+
+
+def normalize_city(city: str) -> str:
+    cleaned = " ".join(city.strip().lower().split())
+    canonical = _CITY_ALIASES.get(cleaned)
+    if canonical is None:
+        raise PolicyError(
+            code="UNSUPPORTED_CITY",
+            message=f"Unsupported city '{city}'. Supported cities: {', '.join(SUPPORTED_CITIES)}.",
+            http_status=422,
+            details={"supported_cities": list(SUPPORTED_CITIES)},
+        )
+    return canonical
+
+
+def normalize_diet(diet: str) -> str:
+    cleaned = diet.strip().lower().replace("-", "").replace(" ", "")
+    aliases = {
+        "vegetarian": "veg",
+        "veg": "veg",
+        "jain": "jain",
+        "eggetarian": "eggetarian",
+        "egg": "eggetarian",
+        "nonveg": "nonveg",
+        "nonvegetarian": "nonveg",
+    }
+    canonical = aliases.get(cleaned)
+    if canonical is None:
+        raise PolicyError(
+            code="UNSUPPORTED_DIET",
+            message=f"Unsupported diet '{diet}'. Supported diets: {', '.join(SUPPORTED_DIETS)}.",
+            http_status=422,
+            details={"supported_diets": list(SUPPORTED_DIETS)},
+        )
+    return canonical
+
+
+def normalize_allergens(allergens: Iterable[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in allergens:
+        key = " ".join(str(raw).strip().lower().split())
+        if not key:
+            continue
+        canonical = _ALLERGEN_SYNONYMS.get(key, key)
+        if canonical not in seen:
+            seen.add(canonical)
+            result.append(canonical)
+    return sorted(result)
+
+
+def is_diet_allowed(dish: Dish, diet: str, jain_only: bool = False) -> bool:
+    if jain_only or diet == "jain":
+        # Strictly require BOTH veg_type == 'veg' AND jain_friendly == True
+        return dish.veg_type == "veg" and bool(dish.jain_friendly)
+    if diet == "veg":
+        return dish.veg_type == "veg"
+    if diet == "eggetarian":
+        return dish.veg_type in ("veg", "egg")
+    if diet == "nonveg":
+        return dish.veg_type in ("veg", "egg", "nonveg")
+    return False
+
+
+def get_allergen_violations(dish: Dish, user_allergens: Iterable[str]) -> list[str]:
+    forbidden = set(normalize_allergens(user_allergens))
+    detected = set(normalize_allergens(dish.allergens or []))
+    return sorted(forbidden.intersection(detected))
+
+
+def is_within_open_hours(open_hours: str, now: datetime | None = None) -> bool:
+    """Parse HH:MM-HH:MM in IST, correctly handling overnight schedules like 18:00-02:00."""
+    match = _OPEN_HOURS_RE.match(open_hours.strip())
+    if not match:
+        return True
+    sh, sm, eh, em = (int(g) for g in match.groups())
+    start = time(hour=sh % 24, minute=sm)
+    end = time(hour=eh % 24, minute=em)
+    local_time = (now.astimezone(IST) if now else datetime.now(IST)).time()
+    if start == end:
+        return True
+    if start < end:
+        return start <= local_time < end
+    # Overnight window (e.g., 18:00-02:00)
+    return local_time >= start or local_time < end
+
+
+def is_restaurant_accepting_orders(
+    restaurant: Restaurant,
+    enforce_open_hours: bool | None = None,
+    now: datetime | None = None,
+) -> bool:
+    if not restaurant.is_open:
+        return False
+    check_hours = settings.enforce_open_hours if enforce_open_hours is None else enforce_open_hours
+    if check_hours and not is_within_open_hours(restaurant.open_hours, now=now):
+        return False
+    return True
+
+
+def validate_same_city(restaurant: Restaurant, user: User) -> None:
+    if restaurant.city.strip().lower() != user.city.strip().lower():
+        raise PolicyError(
+            code="WRONG_CITY",
+            message=(
+                f"{restaurant.name} ({restaurant.id}) is in {restaurant.city}, "
+                f"but your delivery city is {user.city}."
+            ),
+            http_status=409,
+            details={
+                "restaurant_id": restaurant.id,
+                "restaurant_city": restaurant.city,
+                "user_city": user.city,
+            },
+        )
+
+
+def validate_restaurant_open(
+    restaurant: Restaurant,
+    enforce_open_hours: bool | None = None,
+    now: datetime | None = None,
+) -> None:
+    if not restaurant.is_open:
+        raise PolicyError(
+            code="RESTAURANT_CLOSED",
+            message=f"{restaurant.name} ({restaurant.id}) is currently closed and not accepting orders.",
+            http_status=409,
+            details={
+                "restaurant_id": restaurant.id,
+                "is_open": False,
+                "open_hours": restaurant.open_hours,
+            },
+        )
+    check_hours = settings.enforce_open_hours if enforce_open_hours is None else enforce_open_hours
+    if check_hours and not is_within_open_hours(restaurant.open_hours, now=now):
+        raise PolicyError(
+            code="RESTAURANT_OUTSIDE_HOURS",
+            message=(
+                f"{restaurant.name} ({restaurant.id}) is outside its operating hours "
+                f"({restaurant.open_hours} IST)."
+            ),
+            http_status=409,
+            details={
+                "restaurant_id": restaurant.id,
+                "open_hours": restaurant.open_hours,
+            },
+        )
+
+
+def get_dish_block_reasons(dish: Dish, user: User, jain_only: bool = False) -> list[str]:
+    reasons: list[str] = []
+    if not is_diet_allowed(dish, user.diet, jain_only=jain_only):
+        if jain_only or user.diet == "jain":
+            reasons.append(
+                f"Not Jain-friendly vegetarian (veg_type={dish.veg_type}, jain_friendly={dish.jain_friendly})"
+            )
+        else:
+            reasons.append(f"Dish veg_type '{dish.veg_type}' violates profile diet '{user.diet}'")
+    violations = get_allergen_violations(dish, user.allergens or [])
+    if violations:
+        reasons.append(f"Contains restricted allergen(s): {', '.join(violations)}")
+    return reasons
+
+
+def validate_dish_for_user(dish: Dish, user: User, jain_only: bool = False) -> None:
+    violations = get_allergen_violations(dish, user.allergens or [])
+    if violations:
+        raise PolicyError(
+            code="ALLERGEN_VIOLATION",
+            message=(
+                f"Cannot add {dish.name} ({dish.id}): contains restricted allergen(s) "
+                f"{', '.join(violations)}."
+            ),
+            http_status=409,
+            details={"dish_id": dish.id, "allergens": violations},
+        )
+    if not is_diet_allowed(dish, user.diet, jain_only=jain_only):
+        effective = "jain" if jain_only else user.diet
+        raise PolicyError(
+            code="DIET_VIOLATION",
+            message=(
+                f"Cannot add {dish.name} ({dish.id}): not allowed for '{effective}' diet "
+                f"(veg_type={dish.veg_type}, jain_friendly={dish.jain_friendly})."
+            ),
+            http_status=409,
+            details={
+                "dish_id": dish.id,
+                "user_diet": effective,
+                "veg_type": dish.veg_type,
+                "jain_friendly": dish.jain_friendly,
+            },
+        )

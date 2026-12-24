@@ -1,0 +1,518 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.database.models import (
+    Cart,
+    CartItem,
+    Dish,
+    Order,
+    OrderConfirmation,
+    OrderItem,
+    OrderStatusEvent,
+    Restaurant,
+    User,
+)
+from app.security import ensure_utc, utcnow
+from app.services.cart_service import get_or_create_active_cart
+from app.services.catalog_service import get_user_delivery_location
+from app.services.eta_service import calculate_eta
+from app.services.policy_engine import (
+    PolicyError,
+    validate_dish_for_user,
+    validate_restaurant_open,
+    validate_same_city,
+)
+
+ORDER_LIFECYCLE = ("PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED")
+CANCELLABLE_STATUSES = {"PLACED", "ACCEPTED"}
+
+
+def _compute_snapshot_hash(
+    *,
+    cart_id: str,
+    restaurant_id: str,
+    item_tuples: list[tuple[str, int, int]],
+    address_text: str,
+    lat: float,
+    lng: float,
+) -> str:
+    payload = {
+        "cart_id": cart_id,
+        "restaurant_id": restaurant_id,
+        "items": sorted(item_tuples, key=lambda x: x[0]),
+        "address": address_text,
+        "lat": round(lat, 6),
+        "lng": round(lng, 6),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _validate_cart_snapshot(
+    db: Session,
+    user: User,
+    cart: Cart,
+) -> tuple[Restaurant, list[tuple[CartItem, Dish]], int, int, dict[str, Any], str]:
+    items = db.scalars(
+        select(CartItem).where(CartItem.cart_id == cart.id).order_by(CartItem.dish_id.asc())
+    ).all()
+    if not items or not cart.restaurant_id:
+        raise PolicyError(
+            code="EMPTY_CART",
+            message="Your cart is empty. Add at least one dish before previewing or placing an order.",
+            http_status=400,
+        )
+
+    restaurant = db.get(Restaurant, cart.restaurant_id)
+    if restaurant is None:
+        raise PolicyError(
+            code="RESTAURANT_NOT_FOUND",
+            message=f"Restaurant '{cart.restaurant_id}' no longer exists.",
+            http_status=404,
+        )
+
+    validate_same_city(restaurant, user)
+    validate_restaurant_open(restaurant)
+
+    address_text, user_lat, user_lng = get_user_delivery_location(db, user)
+    paired: list[tuple[CartItem, Dish]] = []
+    item_tuples: list[tuple[str, int, int]] = []
+    total = 0
+    max_prep = 0
+
+    for item in items:
+        dish = db.get(Dish, item.dish_id)
+        if dish is None:
+            raise PolicyError(
+                code="DISH_NOT_FOUND",
+                message=f"Dish '{item.dish_id}' is no longer available.",
+                http_status=404,
+            )
+        if dish.restaurant_id != restaurant.id:
+            raise PolicyError(
+                code="CART_INCONSISTENT",
+                message="Cart contains dishes from multiple restaurants.",
+                http_status=409,
+            )
+        validate_dish_for_user(dish, user)
+        paired.append((item, dish))
+        item_tuples.append((dish.id, item.quantity, dish.price))
+        total += dish.price * item.quantity
+        max_prep = max(max_prep, dish.prep_minutes)
+
+    _, _, eta_minutes = calculate_eta(max_prep, restaurant.lat, restaurant.lng, user_lat, user_lng)
+    address_snapshot = {
+        "address": address_text,
+        "city": user.city,
+        "latitude": user_lat,
+        "longitude": user_lng,
+    }
+    snap_hash = _compute_snapshot_hash(
+        cart_id=cart.id,
+        restaurant_id=restaurant.id,
+        item_tuples=item_tuples,
+        address_text=address_text,
+        lat=user_lat,
+        lng=user_lng,
+    )
+    return restaurant, paired, total, eta_minutes, address_snapshot, snap_hash
+
+
+def preview_order(db: Session, user: User) -> dict[str, Any]:
+    cart = get_or_create_active_cart(db, user)
+    restaurant, paired, total, eta_minutes, address_snapshot, snap_hash = _validate_cart_snapshot(
+        db, user, cart
+    )
+
+    now = utcnow()
+    expires_at = now + timedelta(seconds=settings.order_confirmation_ttl_seconds)
+    requires_high_value_ack = total > settings.high_value_order_threshold
+    confirmation_id = f"conf_{secrets.token_urlsafe(18)}"
+
+    confirmation = OrderConfirmation(
+        confirmation_id=confirmation_id,
+        user_id=user.id,
+        cart_id=cart.id,
+        cart_snapshot_hash=snap_hash,
+        total=total,
+        requires_high_value_ack=requires_high_value_ack,
+        high_value_acknowledged_at=None,
+        expires_at=expires_at,
+        used_at=None,
+        created_at=now,
+    )
+    db.add(confirmation)
+    db.commit()
+
+    return {
+        "confirmation_id": confirmation_id,
+        "expires_at": expires_at.isoformat(),
+        "ttl_seconds": settings.order_confirmation_ttl_seconds,
+        "restaurant": {
+            "id": restaurant.id,
+            "name": restaurant.name,
+            "city": restaurant.city,
+            "cuisine": restaurant.cuisine,
+        },
+        "items": [
+            {
+                "dish_id": dish.id,
+                "name": dish.name,
+                "quantity": item.quantity,
+                "unit_price": dish.price,
+                "line_total": dish.price * item.quantity,
+                "veg_type": dish.veg_type,
+                "jain_friendly": bool(dish.jain_friendly),
+                "allergens": list(dish.allergens or []),
+            }
+            for item, dish in paired
+        ],
+        "total": total,
+        "eta_minutes": eta_minutes,
+        "delivery_address": address_snapshot,
+        "requires_high_value_ack": requires_high_value_ack,
+        "high_value_threshold": settings.high_value_order_threshold,
+        "high_value_warning": (
+            f"This order total (₹{total}) exceeds ₹{settings.high_value_order_threshold}. "
+            "Explicit high-value acknowledgement is required before placing the order."
+            if requires_high_value_ack
+            else None
+        ),
+    }
+
+
+def _get_confirmation_for_update(
+    db: Session, confirmation_id: str
+) -> OrderConfirmation | None:
+    stmt = select(OrderConfirmation).where(
+        OrderConfirmation.confirmation_id == confirmation_id.strip()
+    )
+    dialect_name = db.bind.dialect.name if db.bind is not None else ""
+    if dialect_name == "postgresql":
+        stmt = stmt.with_for_update()
+    return db.scalars(stmt).first()
+
+
+def acknowledge_high_value_order(
+    db: Session, user: User, confirmation_id: str
+) -> dict[str, Any]:
+    conf = _get_confirmation_for_update(db, confirmation_id)
+    if conf is None or conf.user_id != user.id:
+        raise PolicyError(
+            code="INVALID_CONFIRMATION",
+            message="Confirmation ID is invalid or does not belong to you.",
+            http_status=400,
+        )
+    if conf.used_at is not None:
+        raise PolicyError(
+            code="CONFIRMATION_ALREADY_USED",
+            message="This confirmation ID has already been used.",
+            http_status=409,
+        )
+    now = utcnow()
+    if ensure_utc(conf.expires_at) < now:
+        raise PolicyError(
+            code="CONFIRMATION_EXPIRED",
+            message="This confirmation ID has expired. Please preview your order again.",
+            http_status=409,
+        )
+
+    cart = db.get(Cart, conf.cart_id)
+    if cart is None or cart.user_id != user.id or cart.status != "ACTIVE":
+        raise PolicyError(
+            code="CART_MODIFIED_AFTER_PREVIEW",
+            message="The cart associated with this confirmation is no longer active.",
+            http_status=409,
+        )
+
+    _, _, live_total, _, _, live_hash = _validate_cart_snapshot(db, user, cart)
+    if live_hash != conf.cart_snapshot_hash or live_total != conf.total:
+        raise PolicyError(
+            code="CART_MODIFIED_AFTER_PREVIEW",
+            message="Your cart or address changed after preview. Please preview the order again.",
+            http_status=409,
+        )
+
+    if conf.high_value_acknowledged_at is None:
+        conf.high_value_acknowledged_at = now
+        db.commit()
+
+    return {
+        "confirmation_id": conf.confirmation_id,
+        "total": conf.total,
+        "requires_high_value_ack": conf.requires_high_value_ack,
+        "high_value_acknowledged": True,
+        "acknowledged_at": ensure_utc(conf.high_value_acknowledged_at).isoformat(),
+    }
+
+
+def place_order(db: Session, user: User, confirmation_id: str) -> dict[str, Any]:
+    if not confirmation_id or not confirmation_id.strip():
+        raise PolicyError(
+            code="INVALID_CONFIRMATION",
+            message="A valid confirmation ID from preview_order is required.",
+            http_status=400,
+        )
+
+    conf = _get_confirmation_for_update(db, confirmation_id)
+    # Invariant 1 & 2: must exist and belong to authenticated user (do not leak others' IDs)
+    if conf is None or conf.user_id != user.id:
+        raise PolicyError(
+            code="INVALID_CONFIRMATION",
+            message="Confirmation ID is invalid or does not belong to you.",
+            http_status=400,
+        )
+    # Invariant 3: unused (single-use)
+    if conf.used_at is not None:
+        raise PolicyError(
+            code="CONFIRMATION_ALREADY_USED",
+            message="This confirmation ID has already been used.",
+            http_status=409,
+        )
+    # Invariant 4: unexpired
+    now = utcnow()
+    if ensure_utc(conf.expires_at) < now:
+        raise PolicyError(
+            code="CONFIRMATION_EXPIRED",
+            message="This confirmation ID has expired. Please preview your order again.",
+            http_status=409,
+        )
+
+    # Lock cart row on PostgreSQL to prevent concurrent double-placement
+    cart_stmt = select(Cart).where(Cart.id == conf.cart_id)
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        cart_stmt = cart_stmt.with_for_update()
+    cart = db.scalars(cart_stmt).first()
+    if cart is None or cart.user_id != user.id or cart.status != "ACTIVE":
+        raise PolicyError(
+            code="CART_MODIFIED_AFTER_PREVIEW",
+            message="The cart associated with this confirmation is no longer active.",
+            http_status=409,
+        )
+
+    # Invariants 5, 6, 7: same city, open restaurant, all dishes pass diet/allergens, unchanged snapshot
+    restaurant, paired, live_total, eta_minutes, address_snapshot, live_hash = _validate_cart_snapshot(
+        db, user, cart
+    )
+    if live_hash != conf.cart_snapshot_hash or live_total != conf.total:
+        raise PolicyError(
+            code="CART_MODIFIED_AFTER_PREVIEW",
+            message="Your cart, prices, or delivery address changed after preview. Please preview again.",
+            http_status=409,
+        )
+
+    # Invariant 8: explicit acknowledgement required above high-value threshold
+    if conf.requires_high_value_ack and conf.high_value_acknowledged_at is None:
+        raise PolicyError(
+            code="HIGH_VALUE_ACK_REQUIRED",
+            message=(
+                f"Order total (₹{live_total}) exceeds ₹{settings.high_value_order_threshold}. "
+                "Call acknowledge_high_value_order with this confirmation_id before placing the order."
+            ),
+            http_status=409,
+            details={
+                "confirmation_id": conf.confirmation_id,
+                "total": live_total,
+                "threshold": settings.high_value_order_threshold,
+            },
+        )
+
+    order = Order(
+        user_id=user.id,
+        restaurant_id=restaurant.id,
+        status="PLACED",
+        total=live_total,
+        eta_minutes=eta_minutes,
+        address_snapshot=address_snapshot,
+        placed_at=now,
+        updated_at=now,
+    )
+    db.add(order)
+    db.flush()
+
+    for item, dish in paired:
+        db.add(
+            OrderItem(
+                order_id=order.id,
+                dish_id=dish.id,
+                dish_name_snapshot=dish.name,
+                quantity=item.quantity,
+                price_snapshot=dish.price,
+            )
+        )
+
+    db.add(
+        OrderStatusEvent(
+            order_id=order.id,
+            old_status=None,
+            new_status="PLACED",
+            created_at=now,
+        )
+    )
+
+    # Atomically consume confirmation and archive ordered cart
+    conf.used_at = now
+    cart.status = "ORDERED"
+    cart.updated_at = now
+    db.flush()
+    db.add(Cart(user_id=user.id, status="ACTIVE", version=1))
+    db.commit()
+    db.refresh(order)
+
+    return serialize_order(db, order)
+
+
+def advance_order_status(
+    db: Session, order: Order, now: datetime | None = None
+) -> Order:
+    """Lazily catch up persisted order status transitions based on elapsed time."""
+    if order.status in ("DELIVERED", "CANCELLED"):
+        return order
+
+    interval = max(1, settings.order_status_interval_seconds)
+    current_time = ensure_utc(now or utcnow())
+    placed_at = ensure_utc(order.placed_at)
+    elapsed_seconds = max(0.0, (current_time - placed_at).total_seconds())
+    target_idx = min(len(ORDER_LIFECYCLE) - 1, int(elapsed_seconds // interval))
+    current_idx = ORDER_LIFECYCLE.index(order.status)
+
+    if target_idx <= current_idx:
+        return order
+
+    prev = order.status
+    for idx in range(current_idx + 1, target_idx + 1):
+        nxt = ORDER_LIFECYCLE[idx]
+        event_time = placed_at + timedelta(seconds=idx * interval)
+        db.add(
+            OrderStatusEvent(
+                order_id=order.id,
+                old_status=prev,
+                new_status=nxt,
+                created_at=event_time,
+            )
+        )
+        prev = nxt
+
+    order.status = prev
+    order.updated_at = current_time
+    db.commit()
+    db.refresh(order)
+    return order
+
+
+def serialize_order(db: Session, order: Order) -> dict[str, Any]:
+    restaurant = db.get(Restaurant, order.restaurant_id)
+    items = db.scalars(
+        select(OrderItem).where(OrderItem.order_id == order.id).order_by(OrderItem.id.asc())
+    ).all()
+    events = db.scalars(
+        select(OrderStatusEvent)
+        .where(OrderStatusEvent.order_id == order.id)
+        .order_by(OrderStatusEvent.created_at.asc())
+    ).all()
+    return {
+        "order_id": order.id,
+        "status": order.status,
+        "can_cancel": order.status in CANCELLABLE_STATUSES,
+        "total": order.total,
+        "eta_minutes": order.eta_minutes,
+        "restaurant": {
+            "id": order.restaurant_id,
+            "name": restaurant.name if restaurant else order.restaurant_id,
+            "city": restaurant.city if restaurant else "",
+            "cuisine": restaurant.cuisine if restaurant else "",
+        },
+        "delivery_address": order.address_snapshot,
+        "items": [
+            {
+                "dish_id": item.dish_id,
+                "name": item.dish_name_snapshot,
+                "quantity": item.quantity,
+                "unit_price": item.price_snapshot,
+                "line_total": item.price_snapshot * item.quantity,
+            }
+            for item in items
+        ],
+        "placed_at": ensure_utc(order.placed_at).isoformat(),
+        "updated_at": ensure_utc(order.updated_at).isoformat(),
+        "status_history": [
+            {
+                "old_status": ev.old_status,
+                "new_status": ev.new_status,
+                "timestamp": ensure_utc(ev.created_at).isoformat(),
+            }
+            for ev in events
+        ],
+    }
+
+
+def _get_user_order(db: Session, user: User, order_id: str) -> Order:
+    order = db.get(Order, order_id.strip())
+    if order is None or order.user_id != user.id:
+        raise PolicyError(
+            code="ORDER_NOT_FOUND",
+            message=f"Order '{order_id}' not found.",
+            http_status=404,
+            details={"order_id": order_id},
+        )
+    return order
+
+
+def track_order(db: Session, user: User, order_id: str) -> dict[str, Any]:
+    order = _get_user_order(db, user, order_id)
+    order = advance_order_status(db, order)
+    return serialize_order(db, order)
+
+
+def list_orders(db: Session, user: User) -> list[dict[str, Any]]:
+    orders = db.scalars(
+        select(Order).where(Order.user_id == user.id).order_by(Order.placed_at.desc())
+    ).all()
+    return [serialize_order(db, advance_order_status(db, order)) for order in orders]
+
+
+def cancel_order(db: Session, user: User, order_id: str) -> dict[str, Any]:
+    order = _get_user_order(db, user, order_id)
+    order = advance_order_status(db, order)
+
+    if order.status == "CANCELLED":
+        raise PolicyError(
+            code="ORDER_ALREADY_CANCELLED",
+            message=f"Order '{order.id}' is already cancelled.",
+            http_status=409,
+        )
+    if order.status not in CANCELLABLE_STATUSES:
+        raise PolicyError(
+            code="ORDER_NOT_CANCELLABLE",
+            message=(
+                f"Order '{order.id}' cannot be cancelled because it is already in "
+                f"status '{order.status}'."
+            ),
+            http_status=409,
+            details={"order_id": order.id, "status": order.status},
+        )
+
+    now = utcnow()
+    old_status = order.status
+    order.status = "CANCELLED"
+    order.updated_at = now
+    db.add(
+        OrderStatusEvent(
+            order_id=order.id,
+            old_status=old_status,
+            new_status="CANCELLED",
+            created_at=now,
+        )
+    )
+    db.commit()
+    db.refresh(order)
+    return serialize_order(db, order)
