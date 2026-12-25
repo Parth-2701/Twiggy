@@ -463,3 +463,107 @@ def test_history_serialization_prevents_dangling_tool_turns():
         {"role": "human", "content": "Hi"},
         {"role": "ai", "content": "Your cart is empty."},
     ]
+
+
+@pytest.mark.anyio
+async def test_mcp_confirmation_edge_cases_expired_jwt_and_invalid_inputs(live_server):
+    from datetime import datetime, timedelta, timezone
+    import jwt
+    from app.config import settings
+    from app.database.models import OrderConfirmation
+
+    base_url, session_factory = live_server
+    mcp_url = f"{base_url}/mcp"
+
+    # Expired JWT rejected with 401 directly at /mcp
+    expired = jwt.encode(
+        {
+            "sub": "expired-mcp-user",
+            "iat": int((datetime.now(timezone.utc) - timedelta(hours=2)).timestamp()),
+            "exp": int((datetime.now(timezone.utc) - timedelta(hours=1)).timestamp()),
+        },
+        settings.jwt_secret,
+        algorithm=settings.jwt_algorithm,
+    )
+    async with httpx2.AsyncClient(follow_redirects=False) as client:
+        exp_resp = await client.post(
+            mcp_url,
+            headers={"Authorization": f"Bearer {expired}"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+        assert exp_resp.status_code == 401
+
+    tok_a = _issue_token(base_url, "veg", [], "Bengaluru")
+    tok_b = _issue_token(base_url, "veg", [], "Bengaluru")
+
+    async with (await open_mcp_session(mcp_url, tok_a)) as sa:
+        # Empty confirmation ID rejected
+        empty_c, ec_err = _parse_mcp_result(await sa.call_tool("place_order", {"confirmation_id": ""}))
+        assert ec_err and empty_c["code"] == "INVALID_CONFIRMATION"
+
+        # Invalid tool inputs return MCP errors
+        bad_qty, bq_err = _parse_mcp_result(await sa.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 0}))
+        assert bq_err and bad_qty
+
+        bad_rest, br_err = _parse_mcp_result(await sa.call_tool("get_menu", {"restaurant_id": "R999"}))
+        assert br_err and bad_rest["code"] == "RESTAURANT_NOT_FOUND"
+
+        bad_dish, bd_err = _parse_mcp_result(await sa.call_tool("add_to_cart", {"dish_id": "D9999"}))
+        assert bd_err and bad_dish["code"] == "DISH_NOT_FOUND"
+
+        bad_track, bt_err = _parse_mcp_result(await sa.call_tool("track_order", {"order_id": "missing-order"}))
+        assert bt_err and bad_track["code"] == "ORDER_NOT_FOUND"
+
+        bad_cancel, bc_err = _parse_mcp_result(await sa.call_tool("cancel_order", {"order_id": "missing-order"}))
+        assert bc_err and bad_cancel["code"] == "ORDER_NOT_FOUND"
+
+        # Valid item + preview -> expire confirmation -> rejected
+        await sa.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 1})
+        prev, err = _parse_mcp_result(await sa.call_tool("preview_order", {}))
+        assert not err
+        conf_exp = prev["confirmation_id"]
+        with session_factory() as db:
+            row = db.get(OrderConfirmation, conf_exp)
+            row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+            db.commit()
+        res_exp, exp_err = _parse_mcp_result(await sa.call_tool("place_order", {"confirmation_id": conf_exp}))
+        assert exp_err and res_exp["code"] == "CONFIRMATION_EXPIRED"
+
+        # Modified quantity after preview invalidates confirmation
+        prev2, _ = _parse_mcp_result(await sa.call_tool("preview_order", {}))
+        conf_qty = prev2["confirmation_id"]
+        await sa.call_tool("update_cart_item", {"dish_id": "D0001", "quantity": 2})
+        res_qty, qty_err = _parse_mcp_result(await sa.call_tool("place_order", {"confirmation_id": conf_qty}))
+        assert qty_err and res_qty["code"] == "CART_MODIFIED_AFTER_PREVIEW"
+
+        # Changed delivery address snapshot after preview invalidates confirmation
+        prev3, _ = _parse_mcp_result(await sa.call_tool("preview_order", {}))
+        conf_addr = prev3["confirmation_id"]
+        p_resp = httpx2.patch(
+            f"{base_url}/api/profile",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={"delivery_address": {"address": "99 Indiranagar 100ft Rd", "latitude": 12.978, "longitude": 77.64}},
+            timeout=5.0,
+        )
+        assert p_resp.status_code == 200
+        res_addr, addr_err = _parse_mcp_result(await sa.call_tool("place_order", {"confirmation_id": conf_addr}))
+        assert addr_err and res_addr["code"] == "CART_MODIFIED_AFTER_PREVIEW"
+
+        # Cross-user cart mutation via MCP fails cleanly
+        async with (await open_mcp_session(mcp_url, tok_b)) as sb:
+            upd_b, upd_err = _parse_mcp_result(await sb.call_tool("update_cart_item", {"dish_id": "D0001", "quantity": 5}))
+            assert upd_err and upd_b["code"] == "ITEM_NOT_IN_CART"
+            rem_b, rem_err = _parse_mcp_result(await sb.call_tool("remove_from_cart", {"dish_id": "D0001"}))
+            assert rem_err and rem_b["code"] == "ITEM_NOT_IN_CART"
+
+        # Valid fresh preview + order placement still works; User B cannot track/cancel it
+        prev4, _ = _parse_mcp_result(await sa.call_tool("preview_order", {}))
+        placed, p_err = _parse_mcp_result(await sa.call_tool("place_order", {"confirmation_id": prev4["confirmation_id"]}))
+        assert not p_err
+        oid = placed["order_id"]
+
+        async with (await open_mcp_session(mcp_url, tok_b)) as sb:
+            tb, tb_err = _parse_mcp_result(await sb.call_tool("track_order", {"order_id": oid}))
+            assert tb_err and tb["code"] == "ORDER_NOT_FOUND"
+            cb, cb_err = _parse_mcp_result(await sb.call_tool("cancel_order", {"order_id": oid}))
+            assert cb_err and cb["code"] == "ORDER_NOT_FOUND"

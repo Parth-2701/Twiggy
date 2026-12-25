@@ -33,9 +33,10 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_fallback_model: str = "gemini-3.1-flash-lite"
 
-    # MCP transport
+    # MCP transport & CORS
     mcp_base_url: str = "http://localhost:8000/mcp"
     allowed_hosts: str = "localhost,127.0.0.1,testserver"
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
     # Commerce & safety rules
     order_confirmation_ttl_seconds: int = 300
@@ -45,6 +46,10 @@ class Settings(BaseSettings):
     avg_delivery_speed_kmph: float = 20.0
     enforce_open_hours: bool = False
     eval_token_enabled: bool = True
+
+    # Optional eval pricing (USD per 1M tokens). Leave unset when billing rate is unknown.
+    eval_input_cost_per_1m: float | None = None
+    eval_output_cost_per_1m: float | None = None
 
     # Dataset path
     dataset_dir: Path = REPO_ROOT / "dataset"

@@ -141,6 +141,10 @@ class Cart(Base):
     __table_args__ = (
         CheckConstraint("status IN ('ACTIVE', 'ORDERED')", name="ck_carts_status"),
         CheckConstraint("version >= 1", name="ck_carts_version_positive"),
+        CheckConstraint(
+            "active_budget IS NULL OR active_budget > 0",
+            name="ck_carts_active_budget_positive",
+        ),
         Index(
             "ix_carts_one_active_per_user",
             "user_id",
@@ -159,6 +163,8 @@ class Cart(Base):
     )
     status: Mapped[str] = mapped_column(String(16), index=True, nullable=False, default="ACTIVE")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # Explicit request-scoped aggregate budget limit (hard-enforced across cart/checkout)
+    active_budget: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow

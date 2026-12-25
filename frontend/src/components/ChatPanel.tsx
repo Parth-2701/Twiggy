@@ -2,15 +2,16 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Loader2, RotateCcw, Send, Sparkles, Wrench } from "lucide-react";
-import { ApiError, streamChatMessage } from "@/lib/api";
+import { ApiError, streamChatMessage, streamOrderStatus } from "@/lib/api";
 import type { CartResponse, ChatMessage, ToolCallRecord } from "@/lib/types";
 import { ToolTrace } from "./ToolTrace";
 
 interface ChatPanelProps {
   token: string;
   city: string;
+  activeOrderId?: string | null;
   onCartUpdate: (cart: CartResponse) => void;
-  onOrderActivity: () => void;
+  onOrderActivity: (orderId?: string) => void;
 }
 
 const STARTER_PROMPTS = [
@@ -20,17 +21,69 @@ const STARTER_PROMPTS = [
   "Show me top-rated open restaurants",
 ];
 
-export function ChatPanel({ token, city, onCartUpdate, onOrderActivity }: ChatPanelProps) {
+export function ChatPanel({
+  token,
+  city,
+  activeOrderId,
+  onCartUpdate,
+  onOrderActivity,
+}: ChatPanelProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [activeTool, setActiveTool] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const seenStatusEventIds = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, activeTool]);
+
+  // Subscribe to pushed SSE order-status updates for the active order
+  useEffect(() => {
+    if (!activeOrderId) return;
+    const controller = new AbortController();
+    let lastEventId: string | null = null;
+    let cancelled = false;
+
+    const connect = async () => {
+      try {
+        await streamOrderStatus(
+          token,
+          activeOrderId,
+          (ev) => {
+            lastEventId = ev.event_id;
+            if (seenStatusEventIds.current.has(ev.event_id)) return;
+            seenStatusEventIds.current.add(ev.event_id);
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `ord-${ev.event_id}`,
+                role: "assistant",
+                content: `Order Update (${ev.new_status.replace(/_/g, " ")}): ${ev.message}`,
+              },
+            ]);
+            onOrderActivity();
+          },
+          { signal: controller.signal, lastEventId }
+        );
+      } catch {
+        if (!cancelled && !controller.signal.aborted) {
+          // One clean reconnect attempt with Last-Event-ID handled transparently
+          setTimeout(() => {
+            if (!cancelled && !controller.signal.aborted) connect();
+          }, 2000);
+        }
+      }
+    };
+
+    connect();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [token, activeOrderId, onOrderActivity]);
 
   const sendMessage = async (rawText: string) => {
     const text = rawText.trim();
@@ -58,14 +111,24 @@ export function ChatPanel({ token, city, onCartUpdate, onOrderActivity }: ChatPa
         onConversation: (id) => setConversationId(id),
         onToolStart: (toolName) => setActiveTool(toolName),
         onToolEnd: (record) => {
-          liveTools.push(record);
+          const idx = record.call_id
+            ? liveTools.findIndex((t) => t.call_id === record.call_id)
+            : -1;
+          if (idx >= 0) {
+            liveTools[idx] = record;
+          } else {
+            liveTools.push(record);
+          }
           setActiveTool(null);
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId ? { ...m, toolCalls: [...liveTools] } : m
             )
           );
-          if (record.tool_name === "place_order" || record.tool_name === "cancel_order") {
+          if (record.tool_name === "place_order" && !record.is_error) {
+            const out = record.output as { order_id?: string } | null;
+            onOrderActivity(out?.order_id);
+          } else if (record.tool_name === "cancel_order") {
             onOrderActivity();
           }
         },

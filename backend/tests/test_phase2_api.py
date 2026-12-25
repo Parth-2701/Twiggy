@@ -458,3 +458,102 @@ def test_profile_allergen_change_blocks_pending_checkout(env):
     blocked = client.post("/api/orders", headers=user, json={"confirmation_id": conf_id})
     assert blocked.status_code == 409
     assert blocked.json()["error"]["code"] == "ALLERGEN_VIOLATION"
+
+
+def test_expired_jwt_and_cross_user_cart_preview_isolation(env):
+    import jwt
+    from app.config import settings
+
+    client, _ = env
+    user_a = _eval_headers(client, diet="veg", allergens=[], city="Bengaluru")
+    user_b = _eval_headers(client, diet="veg", allergens=[], city="Bengaluru")
+
+    # Expired JWT must be rejected with 401
+    expired = jwt.encode(
+        {
+            "sub": "expired-user",
+            "iat": int((datetime.now(timezone.utc) - timedelta(hours=2)).timestamp()),
+            "exp": int((datetime.now(timezone.utc) - timedelta(hours=1)).timestamp()),
+        },
+        settings.jwt_secret,
+        algorithm=settings.jwt_algorithm,
+    )
+    assert client.get("/api/profile", headers={"Authorization": f"Bearer {expired}"}).status_code == 401
+    assert client.get("/api/cart", headers={"Authorization": f"Bearer {expired}"}).status_code == 401
+
+    # User A adds D0001; User B cannot modify, remove, clear, or preview User A's cart
+    assert client.post("/api/cart/items", headers=user_a, json={"dish_id": "D0001", "quantity": 1}).status_code == 200
+    assert client.patch("/api/cart/items/D0001", headers=user_b, json={"quantity": 3}).status_code == 404
+    assert client.delete("/api/cart/items/D0001", headers=user_b).status_code == 404
+    assert client.post("/api/orders/preview", headers=user_b).status_code == 400
+    assert client.delete("/api/cart", headers=user_b).status_code == 200
+
+    # User A's cart remains completely untouched
+    cart_a = client.get("/api/cart", headers=user_a).json()
+    assert cart_a["item_count"] == 1
+    assert cart_a["items"][0]["dish_id"] == "D0001"
+
+
+def test_enforce_open_hours_overnight_integration_and_delivered_cancel(env, monkeypatch):
+    from app.config import settings
+    from app.services import policy_engine
+
+    client, session_factory = env
+    # R010 is in Hyderabad, is_open=True, open_hours="18:00-02:00"
+    hyd = _eval_headers(client, diet="nonveg", allergens=[], city="Hyderabad")
+    with session_factory() as s:
+        r010 = s.get(Restaurant, "R010")
+        assert r010 is not None and r010.open_hours == "18:00-02:00" and r010.is_open is True
+        r010_dish = s.scalars(select(Dish).where(Dish.restaurant_id == "R010")).first()
+    assert r010_dish is not None
+
+    monkeypatch.setattr(settings, "enforce_open_hours", True)
+    # 14:00 IST -> outside 18:00-02:00
+    monkeypatch.setattr(policy_engine, "is_within_open_hours", lambda _oh, now=None: False)
+    closed_hrs = client.post("/api/cart/items", headers=hyd, json={"dish_id": r010_dish.id, "quantity": 1})
+    assert closed_hrs.status_code == 409
+    assert closed_hrs.json()["error"]["code"] == "RESTAURANT_OUTSIDE_HOURS"
+
+    # 23:30 IST / 01:00 IST -> inside 18:00-02:00
+    monkeypatch.setattr(policy_engine, "is_within_open_hours", lambda _oh, now=None: True)
+    assert client.post("/api/cart/items", headers=hyd, json={"dish_id": r010_dish.id, "quantity": 1}).status_code == 200
+    conf_id = client.post("/api/orders/preview", headers=hyd).json()["confirmation_id"]
+    order_id = client.post("/api/orders", headers=hyd, json={"confirmation_id": conf_id}).json()["order_id"]
+
+    # Advance to DELIVERED -> cancel must fail
+    with session_factory() as s:
+        order = s.get(Order, order_id)
+        advance_order_status(s, order, now=order.placed_at.replace(tzinfo=timezone.utc) + timedelta(seconds=120))
+        assert order.status == "DELIVERED"
+    cant_cancel = client.post(f"/api/orders/{order_id}/cancel", headers=hyd)
+    assert cant_cancel.status_code == 409
+    assert cant_cancel.json()["error"]["code"] == "ORDER_NOT_CANCELLABLE"
+
+    # Unknown order returns 404
+    assert client.get("/api/orders/does-not-exist", headers=hyd).status_code == 404
+    assert client.post("/api/orders/does-not-exist/cancel", headers=hyd).status_code == 404
+
+
+def test_cors_origins_env_configurable(tmp_path: Path, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "cors_origins", "https://example-frontend.test,http://localhost:3000")
+    cors_app = create_app()
+    with TestClient(cors_app) as c:
+        resp = c.options(
+            "/health",
+            headers={
+                "Origin": "https://example-frontend.test",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.headers.get("access-control-allow-origin") == "https://example-frontend.test"
+        denied = c.options(
+            "/health",
+            headers={
+                "Origin": "https://evil.example",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert denied.headers.get("access-control-allow-origin") is None

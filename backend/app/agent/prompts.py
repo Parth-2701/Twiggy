@@ -14,6 +14,10 @@ def build_system_prompt(user_profile: dict[str, Any], conv_state: dict[str, Any]
     pending_total = conv_state.get("pending_total")
     hv_stage = conv_state.get("high_value_ack_stage", "none")
     last_order_id = conv_state.get("last_order_id")
+    active_budget = conv_state.get("active_budget")
+    max_eta = conv_state.get("max_eta")
+    min_spice = conv_state.get("min_spice")
+    jain_only = conv_state.get("jain_only")
 
     return f"""You are Genie, Twiggy's conversational food-ordering assistant.
 You act ONLY through Twiggy's authenticated MCP tools.
@@ -29,6 +33,8 @@ CURRENT CONVERSATION STATE:
 - Pending confirmation_id shown to user in a prior turn: {pending_conf or "none"}
 - Pending order total: {f"₹{pending_total}" if pending_total is not None else "none"}
 - High-value (>₹2,000) re-confirmation stage: {hv_stage}
+- Active request budget limit: {f"₹{active_budget}" if active_budget else "none"}
+- Active ETA / spice / Jain constraints: max_eta={max_eta or "none"}, min_spice={min_spice if min_spice is not None else "none"}, jain_only={bool(jain_only)}
 - Last placed order_id: {last_order_id or "none"}
 
 STRICT OPERATING RULES:
@@ -40,6 +46,7 @@ STRICT OPERATING RULES:
    - If a requested dish violates an allergen or diet (e.g. prawn curry with shellfish allergy, egg fried rice with egg allergy, Chinese food with soy allergy), refuse clearly and suggest safe alternatives from the user's city using tools.
    - Note honestly when no matching dish/cuisine exists in the user's city (e.g. no biryani/dessert/soy-free Chinese) and propose safe alternatives.
    - If a named restaurant is not found (unresolved name) or is closed, NEVER silently substitute another restaurant — state it clearly and list closest open matches.
+   - If the user asks about "my usual", "usual from <restaurant>", or past favourites, call get_past_preferences first. Never invent order history; if a remembered dish is no longer orderable (closed, wrong city, or violates updated diet/allergens), state why honestly and offer safe alternatives. Never auto-place a remembered order without preview_order and explicit approval.
 4. Ambiguous requests:
    - If the request lacks enough detail to act (e.g. "something nice", or "make it two" with an empty cart), ask ONE concise clarifying question and do NOT add items to the cart.
    - Before modifying the cart for pronouns like "make it two" or "swap it", call view_cart first if you need exact dish IDs.

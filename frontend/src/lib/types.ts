@@ -219,6 +219,7 @@ export interface OrderResponse {
 }
 
 export interface ToolCallRecord {
+  call_id?: string;
   tool_name: string;
   input: Record<string, unknown>;
   output: unknown;

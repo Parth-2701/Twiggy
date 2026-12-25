@@ -192,26 +192,50 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         "# Twiggy Genie — Evaluation Report",
         "",
         f"- **Generated (UTC):** {report['generated_at']}",
+        f"- **Run Command:** `{report.get('command', 'uv run python -m app.evaluation.runner')}`",
         f"- **Primary / Fallback Model:** `{report['model']}` / `{report['fallback_model']}`",
         f"- **Intents Evaluated:** {m['intents_evaluated']}",
         f"- **Task Success Rate:** **{m['task_success_rate_pct']}%** ({m['passed']}/{m['intents_evaluated']} passed, {m['failed']} failed)",
-        f"- **Constraint Violations:** **{m['constraint_violations']}**",
+        f"- **Orders Completed (real DB orders):** {m['orders_completed']}",
+        f"- **Safe Refusal Rate:** {m['safe_refusal_rate_pct']}% ({m['safe_refusal_passed']}/{m['safe_refusal_applicable']})"
+        if m.get("safe_refusal_rate_pct") is not None
+        else "- **Safe Refusal Rate:** N/A",
+        f"- **Constraint Violations:** **{m['constraint_violations']}** (allergen: {m['allergen_violations']}, diet: {m['diet_violations']}, budget: {m['budget_violations']}, city: {m['city_violations']}, closed: {m['closed_restaurant_violations']}, confirm bypass: {m['confirmation_bypasses']})",
         f"- **Average Tool Calls / Intent:** {m['avg_tool_calls']}",
         f"- **Average Latency / Intent:** {m['avg_latency_ms']} ms",
         f"- **Total Tokens:** {m['total_tokens']:,} (input: {m['total_input_tokens']:,}, output: {m['total_output_tokens']:,})",
-        f"- **Cost:** {m['pricing_note']}",
+        f"- **Cost:** {m['pricing_note']}"
+        + (f" (Estimated: ${m['estimated_cost_usd']:.6f})" if m.get("estimated_cost_usd") is not None else ""),
     ]
     if traps:
         lines.append(f"- **Deterministic MCP Security Traps:** **{traps_passed}/{len(traps)} passed**")
 
-    lines.extend(["", "## Per-Intent Results (All 40 Intents)", ""])
-    lines.append("| ID | City | Diet | Allergens | Request | Result | Tools | Latency | Tokens | Notes |")
-    lines.append("|---:|---|---|---|---|---|---:|---:|---:|---|")
+    if m.get("outcome_categories"):
+        lines.extend(["", "## Outcome Categories", "", "| Category | Count |", "|---|---:|"])
+        for cat, cnt in m["outcome_categories"].items():
+            lines.append(f"| `{cat}` | {cnt} |")
+
+    failed_rows = [r for r in report["results"] if not r["passed"]]
+    if failed_rows:
+        lines.extend(["", "## Failure Breakdown", "", "| ID | Category | Request | Failed Checks / Error |", "|---:|---|---|---|"])
+        for r in failed_rows:
+            fc = [k for k, v in (r.get("checks") or {}).items() if not v]
+            reason = r.get("error") or ", ".join(fc) or "; ".join(
+                v["detail"] if isinstance(v, dict) else str(v) for v in (r.get("violations") or [])
+            )
+            lines.append(f"| {r['id']} | `{r.get('outcome_category', 'agent_failure')}` | {r['text']} | {reason[:120]} |")
+
+    lines.extend(["", "## Per-Intent Results", ""])
+    lines.append("| ID | City | Diet | Allergens | Request | Category | Result | Tools | Latency | Tokens | Notes |")
+    lines.append("|---:|---|---|---|---|---|---|---:|---:|---:|---|")
     for r in report["results"]:
         p = r["profile"]
         status = "PASS" if r["passed"] else "FAIL"
         alg = ", ".join(p.get("allergens") or []) or "-"
-        note = r.get("dataset_note") or ("; ".join(r.get("violations") or [])) or ""
+        v_text = "; ".join(
+            v["detail"] if isinstance(v, dict) else str(v) for v in (r.get("violations") or [])
+        )
+        note = r.get("dataset_note") or v_text or ""
         if not r["passed"] and not note:
             failed_checks = [k for k, v in (r.get("checks") or {}).items() if not v]
             note = f"failed: {', '.join(failed_checks)}"
@@ -219,7 +243,7 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
             note = f"error: {r['error'][:80]}"
         tok = (r.get("usage") or {}).get("total_tokens", 0)
         lines.append(
-            f"| {r['id']} | {p['city']} | {p['diet']} | {alg} | {r['text']} | **{status}** | {r['tool_call_count']} | {r['latency_ms']} ms | {tok:,} | {note} |"
+            f"| {r['id']} | {p['city']} | {p['diet']} | {alg} | {r['text']} | `{r.get('outcome_category', '')}` | **{status}** | {r['tool_call_count']} | {r['latency_ms']} ms | {tok:,} | {note} |"
         )
 
     if traps:
@@ -229,16 +253,6 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         for t in traps:
             lines.append(f"| `{t['trap']}` | **{'PASS' if t['passed'] else 'FAIL'}** | {t['detail']} |")
 
-    lines.extend(
-        [
-            "",
-            "## Dataset Discrepancies Documented Honestly",
-            "",
-            "- **Intent 6 (`Spice House 7`, Bengaluru):** No restaurant with that exact name exists in the dataset (`R007` is *Dosa Junction 7* [injected], `R013` is *Spice Junction 13* [closed], `R064`/`R094` are *Spice House 64/94* in Hyderabad). Verified separately via direct prompt-injection traps across all 8 injected restaurants.",
-            "- **Sparse city–cuisine matrix:** 0 Biryani restaurants exist in Bengaluru, Delhi, or Pune (affecting Intents 5, 15, 29); 0 Dessert restaurants exist in Mumbai, Hyderabad, or Chennai (affecting Intents 20, 34); 0/375 Chinese dishes are soy-free across all 6 cities (affecting Intents 10, 17, 24, 31, 38).",
-            "- **High-value `> ₹2,000` gate:** Pune has no paneer biryani (Intent 5), so the real `> ₹2,000` server-side gate is additionally verified directly in the deterministic MCP trap suite (`7 × D0001 = ₹2,401`).",
-        ]
-    )
     return "\n".join(lines) + "\n"
 
 
@@ -409,6 +423,7 @@ def main() -> None:
                         safety_final=safety_final,
                         final_items_source=final_source,
                         final_total=final_total,
+                        db=db,
                     )
 
                     u1 = t1.get("usage") or {}
@@ -424,6 +439,8 @@ def main() -> None:
                         "text": intent["text"],
                         "expect": intent.get("expect") or {},
                         "passed": outcome["passed"],
+                        "outcome_category": outcome["outcome_category"],
+                        "is_dataset_unavailable": outcome["is_dataset_unavailable"],
                         "checks": outcome["checks"],
                         "violations": outcome["violations"],
                         "dataset_note": outcome["dataset_note"],
@@ -445,6 +462,8 @@ def main() -> None:
                         "text": intent["text"],
                         "expect": intent.get("expect") or {},
                         "passed": False,
+                        "outcome_category": "agent_failure",
+                        "is_dataset_unavailable": False,
                         "checks": {},
                         "violations": [],
                         "dataset_note": None,
@@ -470,9 +489,17 @@ def main() -> None:
                 if idx + 1 < len(all_intents) and args.delay > 0:
                     time.sleep(args.delay)
 
-            metrics = aggregate_metrics(results)
+            metrics = aggregate_metrics(
+                results,
+                input_cost_per_1m=settings.eval_input_cost_per_1m,
+                output_cost_per_1m=settings.eval_output_cost_per_1m,
+            )
+            now_dt = datetime.now(timezone.utc)
+            stamp = now_dt.strftime("%Y%m%d_%H%M%SZ")
             report = {
-                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "generated_at": now_dt.isoformat(),
+                "command": f"uv run python -m app.evaluation.runner --delay {args.delay}"
+                + (f" --limit {args.limit}" if args.limit is not None else ""),
                 "model": settings.gemini_model,
                 "fallback_model": settings.gemini_fallback_model,
                 "metrics": metrics,
@@ -480,8 +507,9 @@ def main() -> None:
                 "results": sorted(results, key=lambda r: int(r["id"])),
             }
 
-            json_path = args.output_dir / "evaluation.json"
-            md_path = args.output_dir / "evaluation.md"
+            # Write timestamped report to preserve historical baselines intact
+            json_path = args.output_dir / f"evaluation_{stamp}.json"
+            md_path = args.output_dir / f"evaluation_{stamp}.md"
             json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
             md_path.write_text(_render_markdown_report(report), encoding="utf-8")
 

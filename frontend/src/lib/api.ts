@@ -218,9 +218,67 @@ export const api = {
   },
 };
 
+export interface OrderStatusPushEvent {
+  event_id: string;
+  order_id: string;
+  old_status: string | null;
+  new_status: string;
+  message: string;
+  timestamp: string;
+  is_terminal: boolean;
+}
+
+export async function streamOrderStatus(
+  token: string,
+  orderId: string,
+  onEvent: (ev: OrderStatusPushEvent) => void,
+  options: { signal?: AbortSignal; lastEventId?: string | null } = {}
+): Promise<void> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+  };
+  if (options.lastEventId) {
+    headers["Last-Event-ID"] = options.lastEventId;
+  }
+
+  const res = await fetch(
+    `${API_BASE}/api/orders/${encodeURIComponent(orderId)}/stream`,
+    { headers, signal: options.signal }
+  );
+  if (!res.ok || !res.body) {
+    throw new ApiError(`Order stream failed (${res.status})`, res.status, "ORDER_STREAM_ERROR");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop() ?? "";
+
+    for (const block of blocks) {
+      if (!block.trim()) continue;
+      let eventName = "message";
+      let dataLine = "";
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) eventName = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+      }
+      if (eventName === "order_status" && dataLine) {
+        onEvent(JSON.parse(dataLine) as OrderStatusPushEvent);
+      }
+    }
+  }
+}
+
 export interface ChatStreamHandlers {
   onConversation?: (conversationId: string) => void;
-  onToolStart?: (toolName: string, input: Record<string, unknown>) => void;
+  onToolStart?: (toolName: string, input: Record<string, unknown>, callId?: string) => void;
   onToolEnd?: (record: ToolCallRecord) => void;
   onToken?: (delta: string) => void;
   onCart?: (cart: CartResponse) => void;
@@ -287,7 +345,7 @@ export async function streamChatMessage(
       const data = JSON.parse(dataLine);
 
       if (eventName === "conversation") handlers.onConversation?.(data.conversation_id);
-      else if (eventName === "tool_start") handlers.onToolStart?.(data.tool_name, data.input);
+      else if (eventName === "tool_start") handlers.onToolStart?.(data.tool_name, data.input, data.call_id);
       else if (eventName === "tool_end") handlers.onToolEnd?.(data as ToolCallRecord);
       else if (eventName === "token") handlers.onToken?.(data.text);
       else if (eventName === "cart") handlers.onCart?.(data as CartResponse);

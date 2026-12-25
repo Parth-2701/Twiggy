@@ -27,6 +27,9 @@ from app.services.catalog_service import get_user_delivery_location
 from app.services.eta_service import calculate_eta
 from app.services.policy_engine import (
     PolicyError,
+    get_dish_block_reasons,
+    is_restaurant_accepting_orders,
+    validate_budget,
     validate_dish_for_user,
     validate_restaurant_open,
     validate_same_city,
@@ -109,6 +112,9 @@ def _validate_cart_snapshot(
         total += dish.price * item.quantity
         max_prep = max(max_prep, dish.prep_minutes)
 
+    # Hard-enforce any active request-scoped aggregate budget at checkout
+    validate_budget(total, cart.active_budget, context="order")
+
     _, _, eta_minutes = calculate_eta(max_prep, restaurant.lat, restaurant.lng, user_lat, user_lng)
     address_snapshot = {
         "address": address_text,
@@ -177,6 +183,7 @@ def preview_order(db: Session, user: User) -> dict[str, Any]:
             for item, dish in paired
         ],
         "total": total,
+        "active_budget": cart.active_budget,
         "eta_minutes": eta_minutes,
         "delivery_address": address_snapshot,
         "requires_high_value_ack": requires_high_value_ack,
@@ -516,3 +523,196 @@ def cancel_order(db: Session, user: User, order_id: str) -> dict[str, Any]:
     db.commit()
     db.refresh(order)
     return serialize_order(db, order)
+
+
+def get_user_preferences(
+    db: Session,
+    user: User,
+    *,
+    restaurant_query: str | None = None,
+    max_price: int | None = None,
+    max_eta: int | None = None,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """Derive preference memory strictly from the authenticated user's non-cancelled orders.
+
+    Every remembered dish is revalidated against live diet, allergen, city, availability,
+    and optional price/ETA constraints. Never invents preferences for first-time users.
+    """
+    orders = db.scalars(
+        select(Order)
+        .where(Order.user_id == user.id, Order.status != "CANCELLED")
+        .order_by(Order.placed_at.desc())
+    ).all()
+
+    if not orders:
+        return {
+            "has_history": False,
+            "completed_order_count": 0,
+            "restaurant_filter": restaurant_query,
+            "favorite_restaurants": [],
+            "favorite_dishes": [],
+            "favorite_cuisines": [],
+            "avg_spice_level": None,
+            "message": "No past non-cancelled orders found for your account.",
+        }
+
+    r_ids = list({o.restaurant_id for o in orders})
+    restaurants = {
+        r.id: r for r in db.scalars(select(Restaurant).where(Restaurant.id.in_(r_ids))).all()
+    }
+
+    needle = (restaurant_query or "").strip().lower()
+    filtered_orders = []
+    for o in orders:
+        r = restaurants.get(o.restaurant_id)
+        if needle:
+            if r is None:
+                continue
+            if needle not in r.name.lower() and needle != r.id.lower():
+                continue
+        filtered_orders.append(o)
+
+    if needle and not filtered_orders:
+        return {
+            "has_history": False,
+            "completed_order_count": len(orders),
+            "restaurant_filter": restaurant_query,
+            "favorite_restaurants": [],
+            "favorite_dishes": [],
+            "favorite_cuisines": [],
+            "avg_spice_level": None,
+            "message": f"No past non-cancelled orders found matching restaurant '{restaurant_query}'.",
+        }
+
+    order_ids = [o.id for o in filtered_orders]
+    order_items = db.scalars(select(OrderItem).where(OrderItem.order_id.in_(order_ids))).all()
+    dish_ids = list({oi.dish_id for oi in order_items})
+    dishes = {
+        d.id: d for d in db.scalars(select(Dish).where(Dish.id.in_(dish_ids))).all()
+    } if dish_ids else {}
+
+    _, user_lat, user_lng = get_user_delivery_location(db, user)
+
+    rest_counts: dict[str, int] = {}
+    cuisine_counts: dict[str, int] = {}
+    for o in filtered_orders:
+        rest_counts[o.restaurant_id] = rest_counts.get(o.restaurant_id, 0) + 1
+        r = restaurants.get(o.restaurant_id)
+        if r is not None:
+            cuisine_counts[r.cuisine] = cuisine_counts.get(r.cuisine, 0) + 1
+
+    dish_stats: dict[str, dict[str, Any]] = {}
+    spice_values: list[int] = []
+    order_map = {o.id: o for o in filtered_orders}
+    for oi in order_items:
+        order_obj = order_map[oi.order_id]
+        entry = dish_stats.setdefault(
+            oi.dish_id,
+            {
+                "dish_id": oi.dish_id,
+                "name": oi.dish_name_snapshot,
+                "restaurant_id": order_obj.restaurant_id,
+                "order_count": 0,
+                "total_quantity": 0,
+                "last_ordered_at": ensure_utc(order_obj.placed_at),
+            },
+        )
+        entry["order_count"] += 1
+        entry["total_quantity"] += oi.quantity
+        placed = ensure_utc(order_obj.placed_at)
+        if placed > entry["last_ordered_at"]:
+            entry["last_ordered_at"] = placed
+
+        dish_obj = dishes.get(oi.dish_id)
+        if dish_obj is not None:
+            spice_values.extend([dish_obj.spice_level] * oi.quantity)
+
+    fav_restaurants = []
+    for rid, cnt in sorted(rest_counts.items(), key=lambda kv: (-kv[1], kv[0]))[: max(1, limit)]:
+        r = restaurants.get(rid)
+        if r is None:
+            continue
+        fav_restaurants.append(
+            {
+                "restaurant_id": r.id,
+                "name": r.name,
+                "city": r.city,
+                "cuisine": r.cuisine,
+                "order_count": cnt,
+                "is_open": bool(r.is_open),
+                "in_user_city": r.city.lower() == user.city.lower(),
+                "accepting_orders": is_restaurant_accepting_orders(r)
+                and r.city.lower() == user.city.lower(),
+            }
+        )
+
+    fav_dishes = []
+    for entry in sorted(
+        dish_stats.values(),
+        key=lambda e: (-e["order_count"], -e["total_quantity"], -e["last_ordered_at"].timestamp(), e["dish_id"]),
+    )[: max(1, limit)]:
+        dish = dishes.get(entry["dish_id"])
+        rest = restaurants.get(entry["restaurant_id"])
+        reasons: list[str] = []
+        eta_min: int | None = None
+        current_price: int | None = None
+        if dish is None:
+            reasons.append("Dish is no longer in the catalog.")
+        if rest is None:
+            reasons.append("Restaurant is no longer in the catalog.")
+        else:
+            if not is_restaurant_accepting_orders(rest):
+                reasons.append(f"{rest.name} ({rest.id}) is currently closed.")
+            if rest.city.lower() != user.city.lower():
+                reasons.append(
+                    f"{rest.name} ({rest.id}) is in {rest.city}, outside your delivery city ({user.city})."
+                )
+        if dish is not None:
+            current_price = dish.price
+            reasons.extend(get_dish_block_reasons(dish, user))
+            if max_price is not None and dish.price > max_price:
+                reasons.append(f"Current price ₹{dish.price} exceeds max ₹{max_price}.")
+            if rest is not None:
+                _, _, eta_min = calculate_eta(dish.prep_minutes, rest.lat, rest.lng, user_lat, user_lng)
+                if max_eta is not None and eta_min > max_eta:
+                    reasons.append(f"ETA {eta_min} min exceeds max {max_eta} min.")
+
+        fav_dishes.append(
+            {
+                "dish_id": entry["dish_id"],
+                "name": dish.name if dish is not None else entry["name"],
+                "restaurant_id": entry["restaurant_id"],
+                "restaurant_name": rest.name if rest is not None else entry["restaurant_id"],
+                "order_count": entry["order_count"],
+                "total_quantity": entry["total_quantity"],
+                "last_ordered_at": entry["last_ordered_at"].isoformat(),
+                "current_price": current_price,
+                "eta_minutes": eta_min,
+                "veg_type": dish.veg_type if dish is not None else None,
+                "jain_friendly": bool(dish.jain_friendly) if dish is not None else None,
+                "allergens": list(dish.allergens or []) if dish is not None else [],
+                "is_currently_orderable": len(reasons) == 0,
+                "unavailable_reasons": reasons,
+            }
+        )
+
+    fav_cuisines = [
+        {"cuisine": c, "order_count": cnt}
+        for c, cnt in sorted(cuisine_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    avg_spice = round(sum(spice_values) / len(spice_values), 2) if spice_values else None
+
+    return {
+        "has_history": True,
+        "completed_order_count": len(filtered_orders),
+        "restaurant_filter": restaurant_query,
+        "favorite_restaurants": fav_restaurants,
+        "favorite_dishes": fav_dishes,
+        "favorite_cuisines": fav_cuisines,
+        "avg_spice_level": avg_spice,
+        "message": (
+            f"Derived from {len(filtered_orders)} past non-cancelled order(s). "
+            "Always confirm with the user via preview_order before placing any order."
+        ),
+    }

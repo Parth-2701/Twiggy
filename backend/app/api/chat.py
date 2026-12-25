@@ -1,7 +1,19 @@
+"""Chat endpoint with genuine incremental SSE streaming and correlated MCP tool traces.
+
+SSE event schema emitted by POST /api/chat (when stream=true):
+- conversation: {"conversation_id": str}
+- tool_start:   {"call_id": str, "tool_name": str, "input": dict}
+- tool_end:     {"call_id": str, "tool_name": str, "input": dict, "output": any, "latency_ms": int, "is_error": bool}
+- token:        {"text": str}
+- cart:         CartResponse dict
+- done:         {"conversation_id", "reply", "tool_calls", "tool_call_count", "state", "model", "usage", "latency_ms"}
+- error:        {"code": str, "message": str}
+"""
 from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -74,12 +86,28 @@ async def chat_with_genie(
 
     async def event_stream():
         queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+        active_call_ids: dict[str, list[str]] = {}
+        streamed_any = False
+
+        def on_conversation(conv_id: str) -> None:
+            queue.put_nowait(("conversation", {"conversation_id": conv_id}))
 
         def on_tool_start(name: str, args: dict[str, Any]) -> None:
-            queue.put_nowait(("tool_start", {"tool_name": name, "input": args}))
+            call_id = f"tc_{uuid.uuid4().hex[:10]}"
+            active_call_ids.setdefault(name, []).append(call_id)
+            queue.put_nowait(("tool_start", {"call_id": call_id, "tool_name": name, "input": args}))
 
         def on_tool_end(record: dict[str, Any]) -> None:
-            queue.put_nowait(("tool_end", record))
+            name = record.get("tool_name", "")
+            stack = active_call_ids.get(name) or []
+            call_id = stack.pop(0) if stack else f"tc_{uuid.uuid4().hex[:10]}"
+            queue.put_nowait(("tool_end", {"call_id": call_id, **record}))
+
+        def on_token(delta: str) -> None:
+            nonlocal streamed_any
+            if delta:
+                streamed_any = True
+                queue.put_nowait(("token", {"text": delta}))
 
         async def _worker():
             try:
@@ -90,16 +118,16 @@ async def chat_with_genie(
                     bearer_token=bearer_token,
                     conversation_id=payload.conversation_id,
                     mcp_url=mcp_url,
+                    on_conversation=on_conversation,
+                    on_token=on_token,
                     on_tool_start=on_tool_start,
                     on_tool_end=on_tool_end,
                 )
-                queue.put_nowait(("conversation", {"conversation_id": result["conversation_id"]}))
-                # Chunk reply into clean streamed deltas for smooth typing UX
                 reply = result["reply"]
-                chunk_size = 24
-                for idx in range(0, len(reply), chunk_size):
-                    queue.put_nowait(("token", {"text": reply[idx : idx + chunk_size]}))
-                    await asyncio.sleep(0)
+                # If the provider returned a reply without streaming deltas (e.g. non-streaming fallback),
+                # emit the complete reply once so the client always displays it.
+                if not streamed_any and reply:
+                    queue.put_nowait(("token", {"text": reply}))
                 queue.put_nowait(("cart", result["cart"]))
                 queue.put_nowait(
                     (
@@ -116,6 +144,8 @@ async def chat_with_genie(
                         },
                     )
                 )
+            except asyncio.CancelledError:
+                raise
             except PermissionError as exc:
                 queue.put_nowait(("error", {"code": "FORBIDDEN", "message": str(exc)}))
             except Exception as exc:
@@ -126,6 +156,8 @@ async def chat_with_genie(
         task = asyncio.create_task(_worker())
         try:
             while True:
+                if await request.is_disconnected():
+                    break
                 item = await queue.get()
                 if item is None:
                     break
@@ -134,6 +166,10 @@ async def chat_with_genie(
         finally:
             if not task.done():
                 task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
     return StreamingResponse(
         event_stream(),

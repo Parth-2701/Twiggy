@@ -261,6 +261,32 @@ def get_dish_block_reasons(dish: Dish, user: User, jain_only: bool = False) -> l
     return reasons
 
 
+def validate_budget(
+    total: int,
+    max_total: int | None,
+    *,
+    context: str = "cart",
+) -> None:
+    """Enforce an active aggregate budget limit across the complete cart/order."""
+    if max_total is None:
+        return
+    if max_total <= 0:
+        raise PolicyError(
+            code="INVALID_BUDGET",
+            message="Budget limit must be a positive integer.",
+            http_status=422,
+        )
+    if total > max_total:
+        raise PolicyError(
+            code="BUDGET_EXCEEDED",
+            message=(
+                f"Projected {context} total (₹{total}) exceeds your active budget limit of ₹{max_total}."
+            ),
+            http_status=409,
+            details={"total": total, "max_total": max_total, "excess": total - max_total},
+        )
+
+
 def validate_dish_for_user(dish: Dish, user: User, jain_only: bool = False) -> None:
     violations = get_allergen_violations(dish, user.allergens or [])
     if violations:

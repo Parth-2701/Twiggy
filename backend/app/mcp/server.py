@@ -77,6 +77,8 @@ class CartOutput(BaseModel):
     high_value_threshold: int
     exceeds_profile_budget: bool
     profile_budget: int | None
+    active_budget: int | None = None
+    effective_budget: int | None = None
     policy_warnings: list[str]
 
 
@@ -87,6 +89,7 @@ class PreviewOrderOutput(BaseModel):
     restaurant: dict[str, Any]
     items: list[dict[str, Any]]
     total: int
+    active_budget: int | None = None
     eta_minutes: int
     delivery_address: dict[str, Any]
     requires_high_value_ack: bool
@@ -114,6 +117,17 @@ class OrderOutput(BaseModel):
     placed_at: str
     updated_at: str
     status_history: list[dict[str, Any]]
+
+
+class PreferencesOutput(BaseModel):
+    has_history: bool
+    completed_order_count: int
+    restaurant_filter: str | None
+    favorite_restaurants: list[dict[str, Any]]
+    favorite_dishes: list[dict[str, Any]]
+    favorite_cuisines: list[dict[str, Any]]
+    avg_spice_level: float | None
+    message: str
 
 
 # --- MCP Server Definition (official MCP Python SDK v2) ---
@@ -200,13 +214,19 @@ def _register_tools(server: MCPServer) -> None:
         dish_id: str = Field(description="Exact dish ID, e.g. 'D0001'"),
         quantity: int = Field(default=1, ge=1, le=50, description="Number of units to add"),
         jain_only: bool = Field(default=False, description="Enforce Jain-friendly vegetarian validation for this addition"),
+        max_total: int | None = Field(default=None, gt=0, description="Optional hard aggregate cart budget limit in INR (persisted across subsequent edits)"),
     ) -> CartOutput:
-        """Add a dish to the authenticated user's cart. Backend enforces city, open-restaurant, diet, and allergen rules."""
+        """Add a dish to the authenticated user's cart. Backend enforces city, open-restaurant, diet, allergen, and active aggregate budget rules."""
         with SessionLocal() as db:
             user = get_authenticated_user(db)
             try:
                 result = cart_service.add_to_cart(
-                    db, user, dish_id=dish_id, quantity=quantity, jain_only=jain_only
+                    db,
+                    user,
+                    dish_id=dish_id,
+                    quantity=quantity,
+                    jain_only=jain_only,
+                    max_total=max_total,
                 )
                 return CartOutput(**result)
             except PolicyError as exc:
@@ -216,12 +236,15 @@ def _register_tools(server: MCPServer) -> None:
     def update_cart_item(
         dish_id: str = Field(description="Exact dish ID already in the cart"),
         quantity: int = Field(ge=0, le=50, description="New quantity (0 removes the item)"),
+        max_total: int | None = Field(default=None, gt=0, description="Optional hard aggregate cart budget limit in INR (cannot loosen an existing active budget)"),
     ) -> CartOutput:
         """Update the quantity of an existing dish in the user's cart (0 removes it)."""
         with SessionLocal() as db:
             user = get_authenticated_user(db)
             try:
-                result = cart_service.update_cart_item(db, user, dish_id=dish_id, quantity=quantity)
+                result = cart_service.update_cart_item(
+                    db, user, dish_id=dish_id, quantity=quantity, max_total=max_total
+                )
                 return CartOutput(**result)
             except PolicyError as exc:
                 _raise_tool_error(exc)
@@ -323,6 +346,29 @@ def _register_tools(server: MCPServer) -> None:
             try:
                 result = order_service.cancel_order(db, user, order_id=order_id)
                 return OrderOutput(**result)
+            except PolicyError as exc:
+                _raise_tool_error(exc)
+
+    @server.tool()
+    def get_past_preferences(
+        restaurant_query: str | None = Field(default=None, description="Optional restaurant name or ID filter, e.g. 'Chaat Hub' or 'R001'"),
+        max_price: int | None = Field(default=None, gt=0, description="Optional maximum dish price filter in INR"),
+        max_eta: int | None = Field(default=None, gt=0, description="Optional maximum delivery ETA in minutes"),
+        limit: int = Field(default=5, ge=1, le=20, description="Max favorite restaurants/dishes to return"),
+    ) -> PreferencesOutput:
+        """Retrieve the authenticated user's recurring restaurants, dishes, and preferences from past non-cancelled orders, revalidated against live safety/availability rules."""
+        with SessionLocal() as db:
+            user = get_authenticated_user(db)
+            try:
+                result = order_service.get_user_preferences(
+                    db,
+                    user,
+                    restaurant_query=restaurant_query,
+                    max_price=max_price,
+                    max_eta=max_eta,
+                    limit=limit,
+                )
+                return PreferencesOutput(**result)
             except PolicyError as exc:
                 _raise_tool_error(exc)
 

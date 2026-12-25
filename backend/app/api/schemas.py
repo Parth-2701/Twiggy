@@ -51,10 +51,17 @@ class CartAddRequest(BaseModel):
     dish_id: str = Field(min_length=1, max_length=16)
     quantity: int = Field(default=1, ge=1, le=50)
     jain_only: bool = False
+    max_total: int | None = Field(default=None, gt=0)
 
 
 class CartUpdateRequest(BaseModel):
     quantity: int = Field(ge=0, le=50)
+    max_total: int | None = Field(default=None, gt=0)
+
+
+class CartBudgetRequest(BaseModel):
+    active_budget: int | None = Field(default=None, gt=0)
+    clear_budget: bool = False
 
 
 class PlaceOrderRequest(BaseModel):

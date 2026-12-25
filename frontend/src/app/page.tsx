@@ -27,7 +27,15 @@ export default function HomePage() {
   const [cart, setCart] = useState<CartResponse | null>(null);
   const [tab, setTab] = useState<Tab>("chat");
   const [ordersRefresh, setOrdersRefresh] = useState(0);
+  const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
   const [bootstrapping, setBootstrapping] = useState(true);
+
+  const handleOrderActivity = useCallback((orderId?: string) => {
+    setOrdersRefresh((n) => n + 1);
+    if (orderId) {
+      setActiveOrderId(orderId);
+    }
+  }, []);
 
   const loadSessionData = useCallback(async (authToken: string) => {
     const [profile, activeCart] = await Promise.all([
@@ -68,6 +76,7 @@ export default function HomePage() {
     setToken(null);
     setUser(null);
     setCart(null);
+    setActiveOrderId(null);
     setTab("chat");
   };
 
@@ -148,8 +157,9 @@ export default function HomePage() {
             <ChatPanel
               token={token}
               city={user.city}
+              activeOrderId={activeOrderId}
               onCartUpdate={setCart}
-              onOrderActivity={() => setOrdersRefresh((n) => n + 1)}
+              onOrderActivity={handleOrderActivity}
             />
           )}
           {tab === "explore" && (
@@ -166,8 +176,8 @@ export default function HomePage() {
             token={token}
             cart={cart}
             onCartChange={setCart}
-            onOrderPlaced={() => {
-              setOrdersRefresh((n) => n + 1);
+            onOrderPlaced={(order) => {
+              handleOrderActivity(order.order_id);
             }}
           />
         </div>

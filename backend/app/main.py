@@ -8,9 +8,15 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.api import auth, cart, chat, evaluation, orders, profile, restaurants
+from app.config import settings
 from app.database.connection import engine
 from app.mcp.server import build_mcp_server, create_mcp_asgi_app
 from app.services.policy_engine import PolicyError
+
+
+def _parse_cors_origins() -> list[str]:
+    origins = [o.strip().rstrip("/") for o in settings.cors_origins.split(",") if o.strip()]
+    return origins or ["http://localhost:3000", "http://127.0.0.1:3000"]
 
 
 def create_app() -> FastAPI:
@@ -31,10 +37,7 @@ def create_app() -> FastAPI:
 
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-        ],
+        allow_origins=_parse_cors_origins(),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

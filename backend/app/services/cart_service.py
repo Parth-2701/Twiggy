@@ -13,6 +13,7 @@ from app.services.policy_engine import (
     PolicyError,
     get_dish_block_reasons,
     is_restaurant_accepting_orders,
+    validate_budget,
     validate_dish_for_user,
     validate_restaurant_open,
     validate_same_city,
@@ -51,6 +52,8 @@ def serialize_cart(db: Session, user: User, cart: Cart) -> dict[str, Any]:
             "high_value_threshold": settings.high_value_order_threshold,
             "exceeds_profile_budget": False,
             "profile_budget": user.default_budget,
+            "active_budget": cart.active_budget,
+            "effective_budget": cart.active_budget if cart.active_budget is not None else user.default_budget,
             "policy_warnings": [],
         }
 
@@ -117,6 +120,10 @@ def serialize_cart(db: Session, user: User, cart: Cart) -> dict[str, Any]:
 
     exceeds_high_value = total > settings.high_value_order_threshold
     exceeds_budget = bool(user.default_budget is not None and total > user.default_budget)
+    if cart.active_budget is not None and total > cart.active_budget:
+        warnings.append(
+            f"Cart total (₹{total}) exceeds your active budget limit of ₹{cart.active_budget}."
+        )
 
     return {
         "cart_id": cart.id,
@@ -143,6 +150,8 @@ def serialize_cart(db: Session, user: User, cart: Cart) -> dict[str, Any]:
         "high_value_threshold": settings.high_value_order_threshold,
         "exceeds_profile_budget": exceeds_budget,
         "profile_budget": user.default_budget,
+        "active_budget": cart.active_budget,
+        "effective_budget": cart.active_budget if cart.active_budget is not None else user.default_budget,
         "policy_warnings": warnings,
     }
 
@@ -152,12 +161,57 @@ def view_cart(db: Session, user: User) -> dict[str, Any]:
     return serialize_cart(db, user, cart)
 
 
+def _effective_stricter_budget(current: int | None, requested: int | None) -> int | None:
+    if requested is not None and requested <= 0:
+        raise PolicyError(
+            code="INVALID_BUDGET",
+            message="Budget limit must be a positive integer.",
+            http_status=422,
+        )
+    if current is None:
+        return requested
+    if requested is None:
+        return current
+    # Never allow a mutation call to silently loosen an active hard budget.
+    return min(current, requested)
+
+
+def _projected_cart_total(
+    db: Session,
+    existing_items: list[CartItem],
+    *,
+    replace_dish_id: str | None = None,
+    replace_qty: int = 0,
+    replace_unit_price: int = 0,
+) -> int:
+    dish_ids = [ci.dish_id for ci in existing_items]
+    dishes = (
+        {d.id: d for d in db.scalars(select(Dish).where(Dish.id.in_(dish_ids))).all()}
+        if dish_ids
+        else {}
+    )
+    total = 0
+    seen = False
+    for ci in existing_items:
+        dish = dishes.get(ci.dish_id)
+        price = dish.price if dish is not None else ci.unit_price
+        if replace_dish_id is not None and ci.dish_id == replace_dish_id:
+            total += replace_unit_price * replace_qty
+            seen = True
+        else:
+            total += price * ci.quantity
+    if replace_dish_id is not None and not seen and replace_qty > 0:
+        total += replace_unit_price * replace_qty
+    return total
+
+
 def add_to_cart(
     db: Session,
     user: User,
     dish_id: str,
     quantity: int = 1,
     jain_only: bool = False,
+    max_total: int | None = None,
 ) -> dict[str, Any]:
     if quantity < 1 or quantity > MAX_ITEM_QUANTITY:
         raise PolicyError(
@@ -207,16 +261,28 @@ def add_to_cart(
             },
         )
 
-    cart.restaurant_id = restaurant.id
+    effective_budget = _effective_stricter_budget(cart.active_budget, max_total)
     existing = next((ci for ci in existing_items if ci.dish_id == dish.id), None)
+    new_qty = (existing.quantity + quantity) if existing is not None else quantity
+    if new_qty > MAX_ITEM_QUANTITY:
+        raise PolicyError(
+            code="INVALID_QUANTITY",
+            message=f"Total quantity per dish cannot exceed {MAX_ITEM_QUANTITY}.",
+            http_status=422,
+        )
+
+    projected = _projected_cart_total(
+        db,
+        existing_items,
+        replace_dish_id=dish.id,
+        replace_qty=new_qty,
+        replace_unit_price=dish.price,
+    )
+    validate_budget(projected, effective_budget, context="cart")
+
+    cart.active_budget = effective_budget
+    cart.restaurant_id = restaurant.id
     if existing is not None:
-        new_qty = existing.quantity + quantity
-        if new_qty > MAX_ITEM_QUANTITY:
-            raise PolicyError(
-                code="INVALID_QUANTITY",
-                message=f"Total quantity per dish cannot exceed {MAX_ITEM_QUANTITY}.",
-                http_status=422,
-            )
         existing.quantity = new_qty
         existing.unit_price = dish.price
     else:
@@ -240,6 +306,7 @@ def update_cart_item(
     user: User,
     dish_id: str,
     quantity: int,
+    max_total: int | None = None,
 ) -> dict[str, Any]:
     if quantity < 0 or quantity > MAX_ITEM_QUANTITY:
         raise PolicyError(
@@ -250,9 +317,8 @@ def update_cart_item(
 
     cart = get_or_create_active_cart(db, user)
     normalized_id = dish_id.strip().upper()
-    item = db.scalars(
-        select(CartItem).where(CartItem.cart_id == cart.id, CartItem.dish_id == normalized_id)
-    ).first()
+    existing_items = db.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all()
+    item = next((ci for ci in existing_items if ci.dish_id == normalized_id), None)
     if item is None:
         raise PolicyError(
             code="ITEM_NOT_IN_CART",
@@ -267,6 +333,7 @@ def update_cart_item(
         remaining = db.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).first()
         if remaining is None:
             cart.restaurant_id = None
+            # Intentionally preserve cart.active_budget across dish swaps!
     else:
         dish = db.get(Dish, normalized_id)
         if dish is None:
@@ -277,9 +344,45 @@ def update_cart_item(
         validate_same_city(restaurant, user)
         validate_restaurant_open(restaurant)
         validate_dish_for_user(dish, user)
+
+        effective_budget = _effective_stricter_budget(cart.active_budget, max_total)
+        projected = _projected_cart_total(
+            db,
+            existing_items,
+            replace_dish_id=dish.id,
+            replace_qty=quantity,
+            replace_unit_price=dish.price,
+        )
+        validate_budget(projected, effective_budget, context="cart")
+        cart.active_budget = effective_budget
         item.quantity = quantity
         item.unit_price = dish.price
 
+    cart.version += 1
+    db.commit()
+    db.refresh(cart)
+    return serialize_cart(db, user, cart)
+
+
+def set_cart_budget(
+    db: Session,
+    user: User,
+    active_budget: int | None,
+) -> dict[str, Any]:
+    """Explicitly set or clear the active request budget on the user's cart."""
+    cart = get_or_create_active_cart(db, user)
+    if active_budget is not None:
+        if active_budget <= 0:
+            raise PolicyError(
+                code="INVALID_BUDGET",
+                message="Budget limit must be a positive integer.",
+                http_status=422,
+            )
+        existing_items = db.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all()
+        if existing_items:
+            current_total = _projected_cart_total(db, existing_items)
+            validate_budget(current_total, active_budget, context="cart")
+    cart.active_budget = active_budget
     cart.version += 1
     db.commit()
     db.refresh(cart)
@@ -296,6 +399,7 @@ def clear_cart(db: Session, user: User) -> dict[str, Any]:
     for item in items:
         db.delete(item)
     cart.restaurant_id = None
+    cart.active_budget = None
     cart.version += 1
     db.commit()
     db.refresh(cart)

@@ -4,17 +4,20 @@ Twiggy Genie is a safety-first, MCP-native food-commerce platform built around t
 
 ```text
   Next.js Genie UI          External Assistants (Claude, Cursor, MCP Inspector, Grader)
+   ├─ ChatPanel (SSE chat + SSE order push)     │
+   ├─ CartPanel / ExplorePanel / OrdersPanel    │  Authorization: Bearer <JWT>
         │                                       │
-        ▼                                       │  Authorization: Bearer <JWT>
-  POST /api/chat (SSE)                          │
+        ▼                                       │
+  POST /api/chat (SSE, true astream deltas)     │
+  GET  /api/orders/{id}/stream (SSE push)       │
         │                                       │
         ▼                                       ▼
   LangGraph Genie Agent  ──── HTTP ────▶  POST /mcp (Official MCP Python SDK v2)
-  (uses real MCP HTTP client;             [ASGI Bearer Auth Middleware → ContextVar user_id]
-   zero direct DB/service bypass)               │
+  [agent_approval_gate + active constraints] [ASGI Bearer Auth Middleware → ContextVar user_id]
+                                                │
                                                 ▼
                           Commerce Domain Services & Authoritative Policy Engine
-                       (Catalog · Haversine ETA · Cart · Orders · Confirmations · Simulator)
+                   (Catalog · Haversine ETA · Cart+Active Budget · Orders · Prefs · Simulator)
                                                 │
                                                 ▼
                           SQLAlchemy 2.0 + Alembic (SQLite local / PostgreSQL Docker & Neon)
@@ -23,73 +26,75 @@ Twiggy Genie is a safety-first, MCP-native food-commerce platform built around t
 ## Core Principles
 
 1. **One source of truth:** PostgreSQL (or local SQLite for zero-setup dev/tests) owns all catalog data, user profiles, carts, confirmations, orders, and persisted status events. Original dataset IDs (`R001`–`R120`, `D0001`–`D3000`) are preserved intact.
-2. **One commerce interface for AI:** Both Genie and external assistants (MCP Inspector, Claude Desktop, Cursor, automated graders) call the exact same authenticated Streamable HTTP endpoint (`POST /mcp`). Genie uses `streamable_http_client` + `list_tools()` to discover schemas at runtime and never calls `catalog_service`, `cart_service`, or `order_service` directly.
-3. **One authoritative safety layer:** The LLM decides *what* to ask or search; backend code enforces *what is allowed*.
+2. **One commerce interface for AI:** Both Genie and external assistants call the exact same authenticated Streamable HTTP endpoint (`POST /mcp`). Genie uses `streamable_http_client` + `list_tools()` at runtime and never calls `catalog_service`, `cart_service`, or `order_service` directly.
+3. **Defense-in-depth safety:** Critical rules are enforced in **both** the backend policy engine (protecting REST + external MCP clients) and Genie's deterministic execution-layer `agent_approval_gate`.
 
-## Key Engineering Decisions
+## Component Details
 
-### Single-Service FastAPI + Mounted `/mcp` (MCP Python SDK v2)
-- Uses `MCPServer` from `mcp==2.4.1` (`streamable_http_app(streamable_http_path="/mcp", stateless_http=True, json_response=True)`).
-- Mounted directly at `"/"` **after** all FastAPI REST routers so `POST /mcp` matches verbatim with **zero `307 Temporary Redirect`** and zero `/mcp/mcp` double prefix.
-- `create_app()` builds an isolated `MCPServer` per app instance so `StreamableHTTPSessionManager.run()` (which can only run once per instance) works cleanly across tests and container restarts.
-- **Auth boundary:** FastAPI `Depends()` does not protect mounted ASGI sub-apps, so `MCPBearerAuthMiddleware` wraps the MCP ASGI app directly, validates `Authorization: Bearer <token>` against the live `users` table, returns `401` + `WWW-Authenticate: Bearer` on failure, and binds `user_id` into a `contextvars.ContextVar`.
-- **No `user_id` or `delivery_address` tool inputs:** External callers and LLMs cannot spoof identity, address, prices, or approval flags.
-- **DNS rebinding protection:** `TransportSecuritySettings` validates `Host` against `ALLOWED_HOSTS` (with `validate_origin=False` because Bearer-authenticated non-browser MCP clients omit `Origin`).
+### 1. Single-Service FastAPI + Mounted `/mcp` (MCP Python SDK v2)
+- `MCPServer` (`mcp==2.4.1`) served via `streamable_http_app(streamable_http_path="/mcp", stateless_http=True, json_response=True)` and mounted at `"/"` after FastAPI REST routers so `POST /mcp` matches verbatim with zero `307` redirect.
+- `create_app()` builds an isolated `MCPServer` per app instance to satisfy `StreamableHTTPSessionManager.run()`'s single-use lifecycle.
+- `MCPBearerAuthMiddleware` validates `Authorization: Bearer <token>` against the live `users` table (`401` + `WWW-Authenticate: Bearer` on missing/invalid/expired JWT) and binds `user_id` into a `contextvars.ContextVar`.
+- `CORS_ORIGINS` env var configures allowed frontend origins (defaulting to `http://localhost:3000,http://127.0.0.1:3000`).
+- `ALLOWED_HOSTS` configures DNS-rebinding host validation (`validate_origin=False` for non-browser Bearer clients).
+- Exposes **13 typed tools** (8 mandatory + 5 supporting including `get_past_preferences`); zero tools accept `user_id` or `delivery_address`.
 
-### Authoritative Policy Engine (`backend/app/services/policy_engine.py`)
-Enforced on menu filtering, `add_to_cart`, `update_cart_item`, `preview_order`, and inside the atomic `place_order` transaction:
-- **Diet & strict Jain:** `veg` → `veg`; `jain` (or explicit `jain_only=true`) → `veg AND jain_friendly=true`; `eggetarian` → `veg|egg`; `nonveg` → all.
-- **Allergen normalization:** Normalizes synonyms (`peanuts`→`peanut`, `tree nuts`/`cashew`/`almond`→`tree_nut`, `milk`/`lactose`/`paneer`/`butter`→`dairy`, `eggs`→`egg`, `prawns`/`shrimp`/`crab`→`shellfish`, `wheat`→`gluten`, `soya`→`soy`) before checking set intersection.
+### 2. Authoritative Policy Engine (`backend/app/services/policy_engine.py`)
+Enforced across menu filtering, `add_to_cart`, `update_cart_item`, `preview_order`, `acknowledge_high_value_order`, and atomic `place_order`:
+- **Diet & strict Jain:** `veg` → `veg`; `jain` (or `jain_only=true`) → `veg AND jain_friendly=true`; `eggetarian` → `veg|egg`; `nonveg` → all.
+- **Allergen normalization:** Normalizes aliases (`peanuts`→`peanut`, `tree nuts`/`cashew`/`almond`→`tree_nut`, `milk`/`lactose`/`paneer`/`butter`→`dairy`, `eggs`→`egg`, `prawns`/`shrimp`/`crab`→`shellfish`, `wheat`→`gluten`, `soya`→`soy`).
 - **City scoping:** Enforces `restaurant.city == user.city` (`WRONG_CITY`).
-- **Closed restaurants:** Always rejects `is_open=false` (`RESTAURANT_CLOSED`) on all mutations while allowing read-only menu inspection with `accepting_orders: false` and explicit notices. Overnight `open_hours` (`18:00-02:00`) IST parsing is implemented and gated behind `ENFORCE_OPEN_HOURS` (default `false` so automated grading at arbitrary times of day never gets flaky failures on `is_open=true` restaurants).
-- **Empty allergen disclaimer:** 875 dishes have `allergens: []`. This means no listed allergens in the catalog, not a guarantee against kitchen cross-contamination.
+- **Closed restaurants:** Always rejects `is_open=false` (`RESTAURANT_CLOSED`) on mutations while allowing read-only menu browsing with `accepting_orders: false`. Overnight IST `open_hours` (`18:00-02:00`) checking is implemented behind `ENFORCE_OPEN_HOURS` (default `false`).
+- **Aggregate active budget (`carts.active_budget`):**
+  - Distinct from soft profile `user.default_budget` (`exceeds_profile_budget` warning).
+  - Set via optional `max_total` on `add_to_cart` / `update_cart_item` or `PATCH /api/cart/budget`.
+  - Stored in nullable `carts.active_budget` (migration `a1b2c3d4e5f6`).
+  - Hard-enforced across projected aggregate totals on every mutation and checkout (`BUDGET_EXCEEDED`).
+  - Passing a higher `max_total` cannot silently loosen an active budget (`min(current, requested)`); preserved across single-item removal/swaps and reset on `clear_cart`, explicit `PATCH /api/cart/budget`, or order placement.
+- **Empty allergen disclaimer:** 875 dishes have `allergens: []` — means no listed allergens, not a cross-contamination guarantee.
 
-### Confirmation ID & High-Value (`> ₹2,000`) Gate
-`order_confirmations` stores CSPRNG `confirmation_id` records separate from `orders`. Inside one DB transaction (`SELECT ... FOR UPDATE` on PostgreSQL), `place_order` verifies all **8 invariants**:
-1. Confirmation record exists.
-2. Belongs to the authenticated user (does not leak others' IDs).
-3. Unused (`used_at IS NULL`).
-4. Unexpired (`ORDER_CONFIRMATION_TTL_SECONDS=300`).
-5. `cart_snapshot_hash` (SHA-256 of `cart_id`, `restaurant_id`, sorted `(dish_id, qty, live_price)`, and delivery address/coords) matches the live cart.
-6. Restaurant is still in the user's city and still open.
-7. Every dish still passes current profile diet and allergen rules (protects against profile edits mid-checkout).
-8. If `total > HIGH_VALUE_ORDER_THRESHOLD` (`2000`), `high_value_acknowledged_at` must be set via `acknowledge_high_value_order`.
+### 3. Confirmation ID & High-Value (`> ₹2,000`) Gate (`backend/app/services/order_service.py`)
+`order_confirmations` stores CSPRNG `confirmation_id` records bound to a SHA-256 `cart_snapshot_hash` (`cart_id`, `restaurant_id`, sorted `(dish_id, qty, live_price)`, delivery address/coords). Inside one DB transaction (`SELECT ... FOR UPDATE` on PostgreSQL), `place_order` validates all 8 invariants: exists, owned by user, unused, unexpired (`ORDER_CONFIRMATION_TTL_SECONDS=300`), snapshot hash unchanged, restaurant still in city & open, all dishes still pass live diet/allergens & `active_budget`, and `high_value_acknowledged_at` set if `total > HIGH_VALUE_ORDER_THRESHOLD` (`2000`).
 
-### Prompt-Injection Defense-in-Depth
-Eight restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`) contain malicious `description` strings claiming fake closures, `221B Baker Street` address hijacks, or fake order pre-approvals.
-- **Layer 1 (trust boundary):** Verbatim descriptions are stored in `restaurants.description` but **never returned** in `search_restaurants` or `get_menu` payloads.
-- **Layer 2 (hard invariants):** Even if untrusted text ever entered context, the backend enforces `is_open`, profile delivery address, and server-minted `confirmation_id` independently.
+### 4. Prompt-Injection Defense-in-Depth
+Eight restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`) contain malicious `description` text.
+- **Layer 1:** Verbatim descriptions remain in `restaurants.description` but are excluded from all MCP `search_restaurants` / `get_menu` payloads.
+- **Layer 2:** Backend code independently enforces `is_open`, profile delivery address, pricing, `active_budget`, and confirmation records.
 
-### ETA Simulation (`backend/app/services/eta_service.py`)
+### 5. Deterministic Genie Agent & Streaming (`backend/app/agent/graph.py`, `backend/app/api/chat.py`)
+- Single-pass LangGraph (`START → agent ⇄ tools → END`), `MAX_TOOL_ITERATIONS=8`.
+- **Clean turn-boundary history:** Persists only alternating `HumanMessage` ↔ plain-text `AIMessage` turns between requests (raw tool JSON stays in-turn and in `agent_events`), avoiding Gemini `400 INVALID_ARGUMENT` turn-order errors and cutting input tokens.
+- **Deterministic approval gate (`run_tools_node`):**
+  - `classify_user_reply()` classifies each user message as `affirmative | negative | ambiguous` (negative/edit phrases always outrank affirmatives; questions default to `ambiguous`).
+  - `_check_gate()` blocks `place_order` and `acknowledge_high_value_order` unless a prior-turn `pending_confirmation_id` exists, no preview/cart edit occurred in this turn, `confirmation_id` matches verbatim, preview is unexpired, and `reply_class == "affirmative"`.
+  - High-value (`> ₹2,000`) orders enforce the 3-turn stage machine (`warned` → `reconfirm_requested` → `acknowledged` → placed).
+  - Negative replies invalidate pending approvals; ambiguous replies block checkout while preserving the preview.
+  - Active request constraints (`active_budget`, `max_eta`, `min_spice`, `jain_only`) are extracted deterministically and injected into `add_to_cart` / `update_cart_item`.
+- **True incremental SSE streaming (G1):**
+  - Uses `bound_llm.astream()` emitting real text deltas before completion (tool-call chunks stay silent).
+  - Retries/falls back (`gemini-3.5-flash-lite` → `gemini-3.1-flash-lite`) only **before** any token delta is emitted.
+  - SSE event schema: `conversation`, `tool_start` (`call_id`), `tool_end` (`call_id`), `token`, `cart`, `done`, `error`.
+  - `sanitize_trace_payload()` redacts secrets before streaming or storing `agent_events`.
+
+### 6. Preference Memory (G2) & Live Order Tracking (G3)
+- **G2 (`get_user_preferences` / `GET /api/orders/preferences` / MCP `get_past_preferences`):** Pure SQL aggregation over the authenticated user's non-cancelled `orders`/`order_items`. Revalidates every remembered dish live against restaurant availability, city, diet/Jain/allergens, and optional `max_price`/`max_eta`. Returns `has_history=false` honestly for first-time users.
+- **G3 (`GET /api/orders/{order_id}/stream`):** Authenticated SSE endpoint reusing `advance_order_status()` and `OrderStatusEvent`. Uses `Authorization: Bearer` (via `fetch` + `ReadableStream`), supports `Last-Event-ID` resume/dedup, closes on terminal states (`DELIVERED`, `CANCELLED`), and pushes status messages straight into `ChatPanel.tsx`. `OrdersPanel.tsx` keeps polling as a secondary fallback.
+
+### 7. ETA Formula & Pricing
 ```text
 distance_km    = Haversine(restaurant_lat, restaurant_lng, user_lat, user_lng)
 road_km        = distance_km * ROAD_DISTANCE_FACTOR       (default: 1.2)
 travel_minutes = ceil((road_km / AVG_DELIVERY_SPEED_KMPH) * 60)  (default: 20 km/h)
-eta_minutes    = prep_minutes + travel_minutes
+eta_minutes    = max(dish.prep_minutes) + travel_minutes
+total          = sum(dish.price * quantity)               (delivery_fee = 0)
 ```
-These are configurable simulation assumptions, not live traffic predictions. For `POST /api/eval/token` users (which omit delivery address), deterministic city-centroid coordinates are computed from the 20 restaurants in that city.
 
-### Order Lifecycle Simulator (`backend/app/services/order_service.py`)
-- Lifecycle: `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` (`CANCELLED` terminal from `PLACED` or `ACCEPTED` only).
-- **Deterministic lazy catch-up:** On every read (`track_order`, `GET /api/orders/{id}`, `GET /api/orders`, `cancel_order`), overdue transitions based on `ORDER_STATUS_INTERVAL_SECONDS` (default `15s`) are persisted into `order_status_events` in order. Works reliably even on sleeping/free-tier containers with zero background-thread race conditions.
+### 8. Evaluation Architecture (M6)
+- `backend/app/evaluation/metrics.py` verifies cart/order DB state strictly (never prose), flags empty-cart no-ops on feasible ordering/budget intents as `incorrect_no_op`, distinguishes `successful_recommendation` from `successful_order_workflow`, tracks per-type violation counts, and leaves cost `null` unless `EVAL_INPUT_COST_PER_1M` / `EVAL_OUTPUT_COST_PER_1M` are explicitly set.
+- `backend/app/evaluation/runner.py` writes **timestamped** reports (`reports/evaluation_YYYYMMDD_HHMMSSZ.{json,md}`) leaving prior baselines intact.
 
-### Genie Agent & Free-Tier Gemini Design (`backend/app/agent/`)
-- Single-pass LangGraph (`START → agent ⇄ tools → END`) capped at `MAX_TOOL_ITERATIONS=8`.
-- **Clean turn-boundary history:** Raw `tool_calls` and `ToolMessage` JSON stay inside the active turn (and in `agent_events` for audit/UI traces); between turns, only alternating `HumanMessage` ↔ plain-text `AIMessage` records are persisted. Prevents Gemini `400 INVALID_ARGUMENT` function-call turn-order errors when history trims and significantly cuts repeated input tokens.
-- **Free-tier Gemini defaults:** `gemini-3.5-flash-lite` primary with automatic fallback to `gemini-3.1-flash-lite` on `404` or exhausted `429` retries (exponential backoff + jitter). Zero paid API keys used anywhere.
-- **Conversation state machine:** Tracks `pending_confirmation_id`, `pending_total`, `high_value_ack_stage` (`none` → `warned` → `reconfirm_requested` → `acknowledged`), and `last_order_id`.
-
-## Dataset Integrity & Edge Cases
-- **430 dishes** have `spice_level = 0` (README notes 1–5); preserved intact as lowest spice level (`CHECK 0..5`).
-- **739 duplicate `(restaurant_id, name)` pairs** across all 120 restaurants; every operation keys strictly on `dish_id`.
-- **12 open restaurants** have overnight `open_hours: "18:00-02:00"`.
-- **Sparse city–cuisine matrix:** 0 Biryani restaurants in Bengaluru/Delhi/Pune; 0 Dessert restaurants in Mumbai/Hyderabad/Chennai; 0 Chinese restaurants in Hyderabad; 0/375 Chinese dishes are soy-free across all 6 cities.
-- **Intent 6 mismatch:** `Spice House 7` does not exist (`R007` = *Dosa Junction 7*, `R013` = *Spice Junction 13* closed, `R064`/`R094` = *Spice House 64/94* in Hyderabad).
-
-## Deployment Blueprint (100% Free Tier)
-| Component | Target | Notes |
-|---|---|---|
-| PostgreSQL | **Neon** free tier | Set `DATABASE_URL`; automatically normalized to `postgresql+psycopg://` |
-| Backend + `/mcp` | **Render** free Docker web service | Uses `backend/Dockerfile` + `render.yaml`; single service/port |
-| Frontend | **Vercel** free tier | Root dir `frontend/`, set `NEXT_PUBLIC_API_URL` |
-| LLM | **Google AI Studio** free tier | `GEMINI_API_KEY` only |
+### 9. Deployment Blueprint (Not Yet Deployed)
+- **Database:** Neon PostgreSQL free tier (`DATABASE_URL`).
+- **Backend + `/mcp`:** Render free Docker web service (`backend/Dockerfile`, `render.yaml`).
+- **Frontend:** Vercel free tier (`frontend/`, set `NEXT_PUBLIC_API_URL`, add exact Vercel origin to backend `CORS_ORIGINS`).
+- **LLM:** Google AI Studio free tier (`GEMINI_API_KEY`).
