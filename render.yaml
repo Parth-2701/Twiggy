@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: twiggy-genie-backend
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_FALLBACK_MODEL
+        value: gemini-3.1-flash-lite
+      - key: ALLOWED_HOSTS
+        sync: false
+      - key: MCP_BASE_URL
+        sync: false
+      - key: ORDER_CONFIRMATION_TTL_SECONDS
+        value: "300"
+      - key: ORDER_STATUS_INTERVAL_SECONDS
+        value: "15"
+      - key: HIGH_VALUE_ORDER_THRESHOLD
+        value: "2000"
+      - key: ENFORCE_OPEN_HOURS
+        value: "false"
+      - key: EVAL_TOKEN_ENABLED
+        value: "true"
