@@ -285,14 +285,16 @@ class _ScriptedLLM:
 
 
 @pytest.mark.anyio
-async def test_genie_agent_multi_turn_via_live_mcp_and_chat_guard(live_server):
+async def test_genie_agent_multi_turn_via_live_mcp_and_chat_guard(live_server, monkeypatch):
+    import app.api.chat as chat_mod
     base_url, session_factory = live_server
     mcp_url = f"{base_url}/mcp"
 
     token_a = _issue_token(base_url, "veg", ["peanut"], "Bengaluru")
     token_b = _issue_token(base_url, "veg", [], "Bengaluru")
 
-    # /api/chat returns clean 503 when GEMINI_API_KEY is unset
+    # /api/chat returns clean 503 when GEMINI_API_KEY is unset (deterministic even with local .env)
+    monkeypatch.setattr(chat_mod.settings, "gemini_api_key", "")
     chat_no_key = httpx2.post(
         f"{base_url}/api/chat",
         headers={"Authorization": f"Bearer {token_a}"},
@@ -426,3 +428,38 @@ async def test_genie_agent_multi_turn_via_live_mcp_and_chat_guard(live_server):
         timeout=5.0,
     )
     assert forbidden_conv.status_code == 404
+
+
+def test_history_serialization_prevents_dangling_tool_turns():
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from app.agent.graph import _deserialize_messages, _serialize_messages
+
+    # Legacy broken DB payload starting with a dangling tool message (caused Gemini 400)
+    legacy = [
+        {"role": "tool", "content": '{"restaurants": []}', "tool_call_id": "t0", "name": "search"},
+        {"role": "ai", "content": "", "tool_calls": [{"name": "get_menu", "args": {}, "id": "t1"}]},
+        {"role": "tool", "content": '{"dishes": []}', "tool_call_id": "t1", "name": "get_menu"},
+        {"role": "ai", "content": "Old reply without leading user turn"},
+        {"role": "human", "content": "Order 7 Mysore Masala Dosa"},
+        {"role": "ai", "content": "", "tool_calls": [{"name": "preview_order", "args": {}, "id": "t2"}]},
+        {"role": "tool", "content": '{"total": 2401}', "tool_call_id": "t2", "name": "preview_order"},
+        {"role": "ai", "content": "Here is your cart preview for ₹2,401."},
+    ]
+    restored = _deserialize_messages(legacy)
+    assert len(restored) == 2
+    assert isinstance(restored[0], HumanMessage)
+    assert isinstance(restored[1], AIMessage)
+    assert not restored[1].tool_calls
+
+    # Fresh serialization of a turn containing tool calls strips raw blobs & starts with human
+    live_msgs = [
+        HumanMessage(content="Hi"),
+        AIMessage(content="", tool_calls=[{"name": "view_cart", "args": {}, "id": "tc1"}]),
+        ToolMessage(content='{"items": []}', tool_call_id="tc1", name="view_cart"),
+        AIMessage(content="Your cart is empty."),
+    ]
+    saved = _serialize_messages(live_msgs)
+    assert saved == [
+        {"role": "human", "content": "Hi"},
+        {"role": "ai", "content": "Your cart is empty."},
+    ]

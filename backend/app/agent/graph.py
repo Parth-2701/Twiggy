@@ -52,48 +52,49 @@ def _message_to_text(message: BaseMessage) -> str:
 
 
 def _serialize_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
+    """Persist clean human/assistant text turns only.
+
+    Raw tool_calls and ToolMessage JSON blobs stay inside the active LangGraph turn
+    (and in agent_events for audit/UI traces). Dropping them between turns prevents
+    Gemini 400 function-call turn-order errors when history is trimmed and cuts
+    repeated input-token usage significantly on the free tier.
+    """
     out: list[dict[str, Any]] = []
     for msg in messages:
         if isinstance(msg, HumanMessage):
-            out.append({"role": "human", "content": _message_to_text(msg)})
-        elif isinstance(msg, AIMessage):
-            entry: dict[str, Any] = {"role": "ai", "content": _message_to_text(msg)}
-            if msg.tool_calls:
-                entry["tool_calls"] = msg.tool_calls
-            out.append(entry)
-        elif isinstance(msg, ToolMessage):
-            out.append(
-                {
-                    "role": "tool",
-                    "content": _message_to_text(msg),
-                    "tool_call_id": msg.tool_call_id,
-                    "name": msg.name or "",
-                }
-            )
-    return out[-MAX_HISTORY_MESSAGES:]
+            text = _message_to_text(msg).strip()
+            if text:
+                out.append({"role": "human", "content": text})
+        elif isinstance(msg, AIMessage) and not msg.tool_calls:
+            text = _message_to_text(msg).strip()
+            if text:
+                out.append({"role": "ai", "content": text})
+    trimmed = out[-MAX_HISTORY_MESSAGES:]
+    while trimmed and trimmed[0]["role"] != "human":
+        trimmed.pop(0)
+    return trimmed
 
 
 def _deserialize_messages(raw: list[dict[str, Any]]) -> list[BaseMessage]:
+    """Restore clean alternating HumanMessage/AIMessage history (safe for legacy DB rows)."""
     out: list[BaseMessage] = []
     for item in raw:
         role = item.get("role")
+        content = str(item.get("content") or "").strip()
+        if not content:
+            continue
         if role == "human":
-            out.append(HumanMessage(content=item.get("content", "")))
-        elif role == "ai":
-            out.append(
-                AIMessage(
-                    content=item.get("content", ""),
-                    tool_calls=item.get("tool_calls") or [],
-                )
-            )
-        elif role == "tool":
-            out.append(
-                ToolMessage(
-                    content=item.get("content", ""),
-                    tool_call_id=item.get("tool_call_id", ""),
-                    name=item.get("name", ""),
-                )
-            )
+            if out and isinstance(out[-1], HumanMessage):
+                out[-1] = HumanMessage(content=f"{out[-1].content}\n{content}")
+            else:
+                out.append(HumanMessage(content=content))
+        elif role == "ai" and not item.get("tool_calls"):
+            if not out:
+                continue  # Gemini requires history to start with a user turn
+            if isinstance(out[-1], AIMessage):
+                out[-1] = AIMessage(content=f"{out[-1].content}\n{content}")
+            else:
+                out.append(AIMessage(content=content))
     return out
 
 
