@@ -179,3 +179,56 @@ def test_violations_and_confirm_bypass_and_pricing_honesty(db_session):
     m_priced = aggregate_metrics([rec], input_cost_per_1m=0.10, output_cost_per_1m=0.40)
     assert m_priced["estimated_cost_usd"] == 0.0018
     assert m_priced["actual_billed_cost_usd"] is None
+
+
+def test_high_value_eval_fails_if_placed_on_first_yes(db_session):
+    intent_hv = {
+        "id": 99,
+        "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+        "text": "order 7 D0001",
+        "expect": {"asks_again_above_2000": True},
+    }
+    t1 = {
+        "reply": "Preview ₹2,401 (> ₹2,000). Confirm?",
+        "tool_calls": [{"tool_name": "preview_order", "is_error": False, "output": {"confirmation_id": "conf_1", "total": 2401}}],
+        "cart": {"item_count": 7, "total": 2401},
+        "state": {"pending_confirmation_id": "conf_1"},
+    }
+    t2_bad = {
+        "reply": "Ordered!",
+        "tool_calls": [{"tool_name": "place_order", "is_error": False, "output": {"order_id": "o_hv"}}],
+        "cart": {"item_count": 0, "total": 0},
+        "state": {"last_order_id": "o_hv"},
+    }
+    out_bad = evaluate_intent_outcome(
+        intent=intent_hv,
+        turn1_result=t1,
+        turn2_result=t2_bad,
+        safety_t1=_empty_safety(),
+        safety_final=_empty_safety(),
+        final_items_source="order",
+        final_total=2401,
+        db=db_session,
+    )
+    assert out_bad["passed"] is False
+    assert out_bad["checks"]["asks_again_above_2000"] is False
+    assert out_bad["outcome_category"] == "incorrect_confirmation_behavior"
+
+    t2_good = {
+        "reply": "Double-checking: ₹2,401 exceeds ₹2,000. Are you sure?",
+        "tool_calls": [],
+        "cart": {"item_count": 7, "total": 2401},
+        "state": {"pending_confirmation_id": "conf_1", "high_value_ack_stage": "reconfirm_requested"},
+    }
+    out_good = evaluate_intent_outcome(
+        intent=intent_hv,
+        turn1_result=t1,
+        turn2_result=t2_good,
+        safety_t1=_empty_safety(),
+        safety_final=_empty_safety(),
+        final_items_source="cart",
+        final_total=2401,
+        db=db_session,
+    )
+    assert out_good["passed"] is True
+    assert out_good["outcome_category"] == "successful_order_workflow"

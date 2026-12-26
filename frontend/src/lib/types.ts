@@ -170,6 +170,10 @@ export interface PreviewOrderResponse {
     allergens: string[];
   }[];
   total: number;
+  profile_budget?: number | null;
+  exceeds_profile_budget?: boolean;
+  profile_budget_warning?: string | null;
+  active_budget?: number | null;
   eta_minutes: number;
   delivery_address: {
     address: string;

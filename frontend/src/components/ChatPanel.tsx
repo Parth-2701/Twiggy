@@ -1,10 +1,77 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Loader2, RotateCcw, Send, Sparkles, Wrench } from "lucide-react";
 import { ApiError, streamChatMessage, streamOrderStatus } from "@/lib/api";
 import type { CartResponse, ChatMessage, ToolCallRecord } from "@/lib/types";
 import { ToolTrace } from "./ToolTrace";
+
+// Lightweight XSS-safe inline markdown renderer (React elements only, no dangerouslySetInnerHTML).
+function renderInlineMarkdown(text: string): ReactNode[] {
+  const parts: ReactNode[] = [];
+  const tokenRe = /(\*\*[^*\n]+\*\*|`[^`\n]+`|\*[^*\n]+\*)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(text.slice(lastIndex, match.index));
+    }
+    const raw = match[0];
+    if (raw.startsWith("**") && raw.endsWith("**")) {
+      parts.push(
+        <strong key={key++} className="font-semibold">
+          {raw.slice(2, -2)}
+        </strong>
+      );
+    } else if (raw.startsWith("`") && raw.endsWith("`")) {
+      parts.push(
+        <code
+          key={key++}
+          className="px-1 py-0.5 rounded bg-black/5 font-mono text-[12px]"
+        >
+          {raw.slice(1, -1)}
+        </code>
+      );
+    } else if (raw.startsWith("*") && raw.endsWith("*")) {
+      parts.push(
+        <em key={key++} className="italic">
+          {raw.slice(1, -1)}
+        </em>
+      );
+    }
+    lastIndex = match.index + raw.length;
+  }
+  if (lastIndex < text.length) {
+    parts.push(text.slice(lastIndex));
+  }
+  return parts;
+}
+
+function renderFormattedContent(content: string): ReactNode {
+  const lines = content.split("\n");
+  return lines.map((line, idx) => {
+    const bulletMatch = line.match(/^(\s*)[-*]\s+(.*)$/);
+    const isLast = idx === lines.length - 1;
+    if (bulletMatch) {
+      const indent = bulletMatch[1].length >= 2 ? "pl-5" : "pl-2";
+      return (
+        <div key={idx} className={`flex items-start gap-1.5 ${indent}`}>
+          <span className="text-slate-500 select-none">•</span>
+          <span className="min-w-0">{renderInlineMarkdown(bulletMatch[2])}</span>
+        </div>
+      );
+    }
+    if (!line.trim()) {
+      return <div key={idx} className="h-2" />;
+    }
+    return (
+      <div key={idx} className={isLast ? "" : "mb-0.5"}>
+        {renderInlineMarkdown(line)}
+      </div>
+    );
+  });
+}
 
 interface ChatPanelProps {
   token: string;
@@ -249,7 +316,13 @@ export function ChatPanel({
                       : "bg-slate-100 text-slate-900 rounded-bl-sm"
                   }`}
                 >
-                  {msg.content || (
+                  {msg.content ? (
+                    msg.role === "assistant" && !msg.isError ? (
+                      renderFormattedContent(msg.content)
+                    ) : (
+                      msg.content
+                    )
+                  ) : (
                     <span className="inline-flex items-center gap-1.5 text-slate-400 text-xs">
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       {activeTool ? `Calling ${activeTool}...` : "Thinking..."}

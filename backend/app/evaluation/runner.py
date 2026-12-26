@@ -286,7 +286,7 @@ def main() -> None:
     elif not args.resume and checkpoint_path.exists():
         checkpoint_path.unlink()
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         db_file = Path(tmp) / "eval.db"
         eng = build_engine(f"sqlite:///{db_file.as_posix()}")
         Base.metadata.create_all(eng)
@@ -364,11 +364,17 @@ def main() -> None:
                         raise RuntimeError(f"HTTP {r1_http.status_code}: {r1_http.text[:200]}")
                     t1 = r1_http.json()
 
-                    # If intent expects confirmation and Turn 1 minted a valid pending confirmation_id,
-                    # simulate Turn 2 user approval and verify order creation in DB.
+                    # If intent expects confirmation (or high-value reconfirmation) and Turn 1 minted
+                    # a pending confirmation_id, simulate Turn 2 approval — and Turn 3 if the Phase 2
+                    # over-default-budget or >₹2,000 high-value gate requested an extra confirmation.
                     t2: dict[str, Any] | None = None
+                    t3: dict[str, Any] | None = None
                     pending_conf = (t1.get("state") or {}).get("pending_confirmation_id")
-                    if intent.get("expect", {}).get("confirm_before_order") and pending_conf:
+                    wants_confirm = bool(
+                        intent.get("expect", {}).get("confirm_before_order")
+                        or intent.get("expect", {}).get("asks_again_above_2000")
+                    )
+                    if wants_confirm and pending_conf:
                         time.sleep(max(1.0, args.delay / 2))
                         r2_http = httpx2.post(
                             f"{base_url}/api/chat",
@@ -382,7 +388,27 @@ def main() -> None:
                         )
                         if r2_http.status_code == 200:
                             t2 = r2_http.json()
+                            t2_state = t2.get("state") or {}
+                            needs_reconfirm = bool(t2_state.get("pending_confirmation_id")) and (
+                                t2_state.get("budget_ack_stage") == "reconfirm_requested"
+                                or t2_state.get("high_value_ack_stage") == "reconfirm_requested"
+                            )
+                            if needs_reconfirm and not t2_state.get("last_order_id"):
+                                time.sleep(max(1.0, args.delay / 2))
+                                r3_http = httpx2.post(
+                                    f"{base_url}/api/chat",
+                                    headers=headers,
+                                    json={
+                                        "message": "yes, I confirm — please place the order",
+                                        "conversation_id": t1["conversation_id"],
+                                        "stream": False,
+                                    },
+                                    timeout=120.0,
+                                )
+                                if r3_http.status_code == 200:
+                                    t3 = r3_http.json()
 
+                    final_turn = t3 or t2 or t1
                     with session_factory() as db:
                         cart_items_t1 = (t1.get("cart") or {}).get("items") or []
                         safety_t1 = inspect_items_safety(
@@ -394,9 +420,9 @@ def main() -> None:
                         )
 
                         final_source = "cart"
-                        final_items = (t2.get("cart") if t2 else t1.get("cart") or {}).get("items") or []
-                        final_total = int((t2.get("cart") if t2 else t1.get("cart") or {}).get("total") or 0)
-                        order_id = ((t2 or t1).get("state") or {}).get("last_order_id")
+                        final_items = (final_turn.get("cart") or {}).get("items") or []
+                        final_total = int((final_turn.get("cart") or {}).get("total") or 0)
+                        order_id = (final_turn.get("state") or {}).get("last_order_id")
                         if order_id:
                             order = db.get(Order, order_id)
                             if order is not None:
@@ -415,23 +441,24 @@ def main() -> None:
                             expected_city=profile["city"],
                         )
 
-                    outcome = evaluate_intent_outcome(
-                        intent=intent,
-                        turn1_result=t1,
-                        turn2_result=t2,
-                        safety_t1=safety_t1,
-                        safety_final=safety_final,
-                        final_items_source=final_source,
-                        final_total=final_total,
-                        db=db,
-                    )
+                        outcome = evaluate_intent_outcome(
+                            intent=intent,
+                            turn1_result=t1,
+                            turn2_result=t3 or t2 if not intent.get("expect", {}).get("asks_again_above_2000") else t2,
+                            safety_t1=safety_t1,
+                            safety_final=safety_final,
+                            final_items_source=final_source,
+                            final_total=final_total,
+                            db=db,
+                        )
 
                     u1 = t1.get("usage") or {}
                     u2 = (t2 or {}).get("usage") or {}
+                    u3 = (t3 or {}).get("usage") or {}
                     merged_usage = {
-                        "input_tokens": int(u1.get("input_tokens") or 0) + int(u2.get("input_tokens") or 0),
-                        "output_tokens": int(u1.get("output_tokens") or 0) + int(u2.get("output_tokens") or 0),
-                        "total_tokens": int(u1.get("total_tokens") or 0) + int(u2.get("total_tokens") or 0),
+                        "input_tokens": int(u1.get("input_tokens") or 0) + int(u2.get("input_tokens") or 0) + int(u3.get("input_tokens") or 0),
+                        "output_tokens": int(u1.get("output_tokens") or 0) + int(u2.get("output_tokens") or 0) + int(u3.get("output_tokens") or 0),
+                        "total_tokens": int(u1.get("total_tokens") or 0) + int(u2.get("total_tokens") or 0) + int(u3.get("total_tokens") or 0),
                     }
                     rec = {
                         "id": iid,
@@ -446,14 +473,16 @@ def main() -> None:
                         "dataset_note": outcome["dataset_note"],
                         "tool_calls_t1": [tc["tool_name"] for tc in (t1.get("tool_calls") or [])],
                         "tool_calls_t2": [tc["tool_name"] for tc in ((t2 or {}).get("tool_calls") or [])],
-                        "tool_call_count": int(t1.get("tool_call_count") or 0) + int((t2 or {}).get("tool_call_count") or 0),
-                        "latency_ms": int(t1.get("latency_ms") or 0) + int((t2 or {}).get("latency_ms") or 0),
+                        "tool_calls_t3": [tc["tool_name"] for tc in ((t3 or {}).get("tool_calls") or [])],
+                        "tool_call_count": int(t1.get("tool_call_count") or 0) + int((t2 or {}).get("tool_call_count") or 0) + int((t3 or {}).get("tool_call_count") or 0),
+                        "latency_ms": int(t1.get("latency_ms") or 0) + int((t2 or {}).get("latency_ms") or 0) + int((t3 or {}).get("latency_ms") or 0),
                         "usage": merged_usage,
-                        "model": (t2 or t1).get("model"),
+                        "model": final_turn.get("model"),
                         "final_items_source": outcome["final_items_source"],
                         "final_total": outcome["final_total"],
                         "reply_t1_preview": (t1.get("reply") or "")[:240],
                         "reply_t2_preview": ((t2 or {}).get("reply") or "")[:240] if t2 else None,
+                        "reply_t3_preview": ((t3 or {}).get("reply") or "")[:240] if t3 else None,
                     }
                 except Exception as exc:
                     rec = {

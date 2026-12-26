@@ -22,7 +22,8 @@ interface CartPanelProps {
 
 export function CartPanel({ token, cart, onCartChange, onOrderPlaced }: CartPanelProps) {
   const [preview, setPreview] = useState<PreviewOrderResponse | null>(null);
-  const [highValueStep, setHighValueStep] = useState<"idle" | "warned">("idle");
+  const [highValueStep, setHighValueStep] = useState<"idle" | "warned" | "acknowledged">("idle");
+  const [budgetStep, setBudgetStep] = useState<"idle" | "warned" | "confirmed">("idle");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successOrder, setSuccessOrder] = useState<OrderResponse | null>(null);
@@ -30,6 +31,7 @@ export function CartPanel({ token, cart, onCartChange, onOrderPlaced }: CartPane
   const resetPreview = () => {
     setPreview(null);
     setHighValueStep("idle");
+    setBudgetStep("idle");
   };
 
   const handleQty = async (dishId: string, nextQty: number) => {
@@ -72,6 +74,7 @@ export function CartPanel({ token, cart, onCartChange, onOrderPlaced }: CartPane
       const p = await api.previewOrder(token);
       setPreview(p);
       setHighValueStep(p.requires_high_value_ack ? "warned" : "idle");
+      setBudgetStep(p.exceeds_profile_budget ? "warned" : "idle");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to preview order.");
     } finally {
@@ -84,8 +87,19 @@ export function CartPanel({ token, cart, onCartChange, onOrderPlaced }: CartPane
     setError(null);
     setBusy(true);
     try {
-      if (preview.requires_high_value_ack) {
-        await api.acknowledgeHighValue(token, preview.confirmation_id);
+      // First click on a high-value (>₹2,000) or over-default-budget preview records
+      // acknowledgement / confirmation ONLY — never places the order in one click.
+      const needsHvConfirm = preview.requires_high_value_ack && highValueStep === "warned";
+      const needsBudgetConfirm = Boolean(preview.exceeds_profile_budget) && budgetStep === "warned";
+      if (needsHvConfirm || needsBudgetConfirm) {
+        if (needsHvConfirm) {
+          await api.acknowledgeHighValue(token, preview.confirmation_id);
+          setHighValueStep("acknowledged");
+        }
+        if (needsBudgetConfirm) {
+          setBudgetStep("confirmed");
+        }
+        return;
       }
       const placed = await api.placeOrder(token, preview.confirmation_id);
       setSuccessOrder(placed);
@@ -247,9 +261,24 @@ export function CartPanel({ token, cart, onCartChange, onOrderPlaced }: CartPane
             <div className="text-slate-600">
               Deliver to: {preview.delivery_address.address} ({preview.eta_minutes} min)
             </div>
+            {preview.profile_budget_warning && (
+              <div className="rounded bg-amber-50 border border-amber-200 text-amber-900 p-2 font-medium">
+                {preview.profile_budget_warning}
+              </div>
+            )}
             {preview.high_value_warning && (
               <div className="rounded bg-amber-100 text-amber-900 p-2 font-medium">
                 {preview.high_value_warning}
+              </div>
+            )}
+            {(highValueStep === "warned" || budgetStep === "warned") && (
+              <div className="text-[11px] text-amber-900 font-medium">
+                Step 1 of 2: Review the warning above before confirming placement.
+              </div>
+            )}
+            {(highValueStep === "acknowledged" || budgetStep === "confirmed") && (
+              <div className="text-[11px] text-emerald-800 font-medium">
+                Step 2 of 2: Double-check complete — click below to place ₹{preview.total}.
               </div>
             )}
             <div className="flex gap-2 pt-1">
@@ -260,7 +289,11 @@ export function CartPanel({ token, cart, onCartChange, onOrderPlaced }: CartPane
                 className="flex-1 rounded-lg bg-brand-600 hover:bg-brand-700 disabled:opacity-60 text-white font-semibold py-2 transition"
               >
                 {highValueStep === "warned"
-                  ? `Confirm ₹${preview.total} (>₹${preview.high_value_threshold})`
+                  ? `Continue (above ₹${preview.high_value_threshold})`
+                  : budgetStep === "warned"
+                  ? `Continue (above ₹${preview.profile_budget})`
+                  : highValueStep === "acknowledged" || budgetStep === "confirmed"
+                  ? `Yes, place ₹${preview.total} order`
                   : `Place order (₹${preview.total})`}
               </button>
               <button

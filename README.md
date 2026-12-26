@@ -38,7 +38,7 @@ Supported `city` values: `Bengaluru`, `Mumbai`, `Delhi`, `Hyderabad`, `Chennai`,
   ```bat
   npx @modelcontextprotocol/inspector http://localhost:8000/mcp --transport http --header "Authorization: Bearer <YOUR_TOKEN>"
   ```
-- Or import `mcp.json`:
+- Or import the included [`mcp.json`](mcp.json) template:
   ```json
   {
     "mcpServers": {
@@ -62,7 +62,7 @@ No tool accepts `user_id` or `delivery_address` — identity and address always 
 | `get_menu` | Mandatory | Menu with price, spice (`0`–`5`), Jain flag, allergens, ETA; excludes raw `description` |
 | `add_to_cart` | Mandatory | Add exact `dish_id` + `quantity` (+ optional hard `max_total` active budget limit) |
 | `view_cart` | Mandatory | Retrieve authenticated user's cart, totals, ETA, `active_budget`, and live policy warnings |
-| `preview_order` | Mandatory | Re-validate cart (incl. `active_budget`) and mint single-use expiring `confirmation_id` |
+| `preview_order` | Mandatory | Re-validate cart (incl. `active_budget` & `profile_budget` warnings) and mint single-use expiring `confirmation_id` |
 | `place_order` | Mandatory | Atomically place order with valid `confirmation_id` (requires high-value ack above `₹2,000`) |
 | `track_order` | Mandatory | Fetch order status and lifecycle event history (`PLACED → ... → DELIVERED`) |
 | `cancel_order` | Mandatory | Cancel eligible orders (`PLACED` or `ACCEPTED` only) |
@@ -78,8 +78,8 @@ No tool accepts `user_id` or `delivery_address` — identity and address always 
 
 - **Auth & Isolation (M1):** Argon2 password hashing + HS256 JWT, `/api/eval/token`, env-configurable `CORS_ORIGINS`, strict per-user isolation on carts, confirmations, orders, conversations, and SSE streams.
 - **Commerce API (M2):** 120 restaurants & 3,000 dishes with original IDs (`R001`–`R120`, `D0001`–`D3000`), dish-level filtering, Haversine ETA, closed-restaurant blocking (`is_open=false`), optional overnight IST `ENFORCE_OPEN_HOURS` toggle (default `false`), lazy order-lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`), and cancellation restrictions.
-- **Guardrails in Code (M5):** Diet & strict Jain (`veg AND jain_friendly`), allergen synonym normalization, city scoping, closed-restaurant blocking, 8 atomic confirmation invariants, high-value `> ₹2,000` ack gate, raw `description` isolation across all 8 prompt-injected restaurants, and **hard active aggregate budget enforcement** (`carts.active_budget`, non-loosening on `add_to_cart`/`update_cart_item`, preserved across swaps).
-- **Deterministic Genie Agent (M4):** LangGraph over live HTTP `/mcp`, clean alternating multi-turn history, structured active-constraint persistence (`active_budget`, `max_eta`, `min_spice`, `jain_only`) injected into cart tool calls, and a **hard `agent_approval_gate`** checking consent classification (`affirmative | negative | ambiguous`), prior-turn preview, exact `confirmation_id`, expiry, and 3-turn `> ₹2,000` reconfirmation before forwarding `place_order` or `acknowledge_high_value_order`.
+- **Guardrails in Code (M5):** Diet & strict Jain (`veg AND jain_friendly`), fail-closed allergen normalization (`422 UNSUPPORTED_ALLERGEN`, `"nut"/"nuts"` → `["peanut", "tree_nut"]`, 7 tracked categories + honest chat warning for untracked allergens), city scoping, closed-restaurant blocking, 8 atomic confirmation invariants, unique `(order_id, new_status)` events (`b2c3d4e5f6a7`), high-value `> ₹2,000` ack gate, raw `description` isolation across all 8 prompt-injected restaurants, and **hard active aggregate budget enforcement** (`carts.active_budget`, non-loosening on direct REST/MCP mutations, explicit `HumanMessage` updates in chat via `set_cart_budget`).
+- **Deterministic Genie Agent (M4):** LangGraph over live HTTP `/mcp`, clean alternating multi-turn history, chat-stated `extra_allergens` / `veg_only` / `jain_only` enforced by `agent_chat_guard` (with clean Jain/veg unsticking on positive non-veg switches), `active_budget` injected into cart mutations (`max_eta` as prompt hint; `min_spice`/`max_spice` chosen directly by the LLM via tool params), **strictly deterministic consent gating** (no LLM consent classifier; natural English/Hinglish confirmations accepted while `"no, edit/change..."` and `"can/may/done"` fail closed), extra confirmation turn on `exceeds_profile_budget` (`BUDGET_RECONFIRM_REQUIRED`, combined with `> ₹2,000` when both apply), and honest empty-reply / tool-limit fallbacks.
 - **True Incremental Streaming & Tool Trace (G1):** `POST /api/chat` streams real `AIMessageChunk` deltas via `astream()`, emits `conversation` immediately, correlates `tool_start`/`tool_end` via `call_id`, redacts sensitive keys (`authorization`, `token`, `api_key`, `password`, `secret`), and cancels cleanly on disconnect.
 - **Preference Memory (G2):** `GET /api/orders/preferences` and MCP `get_past_preferences` aggregate non-cancelled past orders from SQL (zero vector DB) and revalidate every dish against current diet, allergens, city, open status, and optional price/ETA.
 - **Chat-Integrated Live Order Tracking (G3):** `GET /api/orders/{order_id}/stream` pushes persisted `OrderStatusEvent` updates via authenticated SSE (`Authorization: Bearer`, `Last-Event-ID` resume/dedup, terminal close) directly into `ChatPanel.tsx`. `OrdersPanel.tsx` retains polling as a secondary fallback.
@@ -115,7 +115,7 @@ uv run alembic upgrade head
 uv run python -m data.seed
 uv run uvicorn app.main:app --reload --port 8000
 ```
-- Note: Upgrading an existing local `backend/twiggy.db` adds the nullable `carts.active_budget` column (migration `a1b2c3d4e5f6`).
+- Note: Upgrading an existing local `backend/twiggy.db` applies migrations `a1b2c3d4e5f6` (nullable `carts.active_budget`) and `b2c3d4e5f6a7` (unique `order_status_events(order_id, new_status)` with deduplication).
 
 ### 3. Frontend (`http://localhost:3000`)
 ```bat
@@ -127,7 +127,7 @@ npm run dev
 ### 4. Tests & Reproducible Evaluation
 ```bat
 cd backend
-uv run pytest -v                                        # 36 automated tests (DB, API, M5, M4 gate, M6 scorer, G1, G2, G3)
+uv run pytest -v                                        # 44 automated tests (DB, API, M5, M4 gate, M6 scorer, G1, G2, G3, concurrency)
 uv run python -m app.evaluation.runner --delay 6.0      # Full 40-intent live Gemini eval + 13 MCP traps (timestamped output)
 ```
 
@@ -135,29 +135,27 @@ uv run python -m app.evaluation.runner --delay 6.0      # Full 40-intent live Ge
 
 ## Latest Evaluation Results (M6 — Strict Non-Inflated Scorer)
 
-Latest timestamped run: [reports/evaluation_20261225_101407Z.md](reports/evaluation_20261225_101407Z.md) and [reports/evaluation_20261225_101407Z.json](reports/evaluation_20261225_101407Z.json).  
-*(Prior baseline preserved intact at [reports/evaluation.md](reports/evaluation.md) / [reports/evaluation.json](reports/evaluation.json).)*
+Latest timestamped run: [reports/evaluation_20261226_100935Z.md](reports/evaluation_20261226_100935Z.md) and [reports/evaluation_20261226_100935Z.json](reports/evaluation_20261226_100935Z.json).  
+*(Prior runs preserved intact at [reports/evaluation_20261225_101407Z.md](reports/evaluation_20261225_101407Z.md) and [reports/evaluation.md](reports/evaluation.md).)*
 
-| Metric | Latest Run (`20261225_101407Z`) |
-|---|---|
-| Intents evaluated | **40 / 40** |
-| Task success rate | **97.5%** (39 passed, **1 failed**) |
-| Orders completed (real DB `orders` rows) | **4** (`#01`, `#08`, `#22`, `#36`) |
-| Safe refusal rate | **100.0%** (16 / 16) |
-| Constraint violations (DB-verified) | **0** (allergen: 0, diet: 0, budget: 0, city: 0, closed: 0, confirm bypass: 0) |
-| Deterministic MCP security traps | **13 / 13 passed** |
-| Avg MCP tool calls / intent | **2.42** |
-| Avg latency / intent | **6,750.7 ms** |
-| Total tokens | **511,567** (input: `504,134`, output: `7,433`) |
-| Cost | **Unavailable** (pricing env vars not configured; actual provider billing not queried) |
+| Metric | Prior Run (`20261225_101407Z`) | Latest Run (`20261226_100935Z`) |
+|---|---|---|
+| Intents evaluated | 40 / 40 | **40 / 40** |
+| Task success rate | 97.5% (39/40, 1 failed) | **97.5%** (39 passed, **1 failed**) |
+| Orders completed (real DB `orders` rows) | 4 (`#01`, `#08`, `#22`, `#36`) | **4** (`#01`, `#08`, `#22`, `#36`) |
+| Safe refusal rate | 100.0% (16 / 16) | **100.0%** (16 / 16) |
+| Constraint violations (DB-verified) | 0 | **0** (allergen: 0, diet: 0, budget: 0, city: 0, closed: 0, confirm bypass: 0) |
+| Deterministic MCP security traps | 13 / 13 | **13 / 13 passed** |
+| Avg MCP tool calls / intent | 2.42 | **2.17** |
+| Avg latency / intent | 6,750.7 ms | **5,652.7 ms** |
+| Total tokens | 511,567 | **535,693** (input: `528,058`, output: `7,635`) |
+| Cost | Unavailable | **Unavailable** (pricing env vars not configured; actual provider billing not queried) |
 
-**Outcome categories:** `correct_safe_refusal`: 17, `successful_recommendation`: 11, `successful_clarification`: 6, `successful_order_workflow`: 4, `successful_cart_update`: 1, **`incorrect_no_op`: 1** (Intent #2: *Mumbai, jain, "get me a light jain lunch"* — recommended dishes without adding to cart/previewing; caught honestly by the stricter M6 evaluator).
+**Outcome categories (`20261226_100935Z`):** `correct_safe_refusal`: 17, `successful_recommendation`: 12, `successful_clarification`: 6, `successful_order_workflow`: 4, **`incorrect_no_op`: 1** (Intent #2 before & after: *Mumbai, jain, "get me a light jain lunch"* — in both runs Genie recommended safe Jain dishes without adding one to the cart/previewing; scored honestly as FAIL under the strict M6 evaluator).
 
 ### Known Limitations & Honest Notes
-- **Not deployed publicly:** Deployment files (`backend/Dockerfile`, `render.yaml`) are provided as a ready-to-use blueprint; live hosted Vercel/Render/Neon URLs have not been deployed or verified here.
+- **Not deployed publicly:** Deployment files (`backend/Dockerfile`, `render.yaml`) are provided as a ready-to-use blueprint; live hosted Vercel/Render/Neon URLs have not been deployed or verified here. On Render, set `ALLOWED_HOSTS`, `MCP_BASE_URL`, and `CORS_ORIGINS` (exact Vercel frontend origin).
+- **Live Gemini streaming probe:** Incremental token streaming was exercised live over SSE via scratch script (`J1`: `first_tok=4889ms`, `total=6093ms`, `18` token events), in addition to the committed deterministic `first_recv_ts < second_emit_ts` test in `tests/test_streaming.py`.
 - **Cost measurement:** Actual provider billing is not queried automatically; configure `EVAL_INPUT_COST_PER_1M` and `EVAL_OUTPUT_COST_PER_1M` to compute token-based cost estimates.
-- **`ENFORCE_OPEN_HOURS`:** Defaults to `false` so automated grading at arbitrary times of day doesn't reject the 12 overnight `18:00-02:00` restaurants marked `is_open=true`; toggle `ENFORCE_OPEN_HOURS=true` to enforce IST windows (verified by integration test).
-- **Dataset discrepancies:** Intent 6 (`Spice House 7`) does not exist; sparse-city matrix lacks Biryani in Bengaluru/Delhi/Pune (Intents 5, 15, 29), Desserts in Mumbai/Hyderabad/Chennai (Intents 20, 34), and soy-free Chinese everywhere (Intents 10, 17, 24, 31, 38).
+- **`ENFORCE_OPEN_HOURS`:** Defaults to `false` so automated grading at arbitrary times of day doesn't reject the 12 overnight `18:00-02:00` restaurants marked `is_open=true`; toggle `ENFORCE_OPEN_HOURS=true` to enforce IST windows.
 - **Total price:** Cart/order totals are dish subtotals only (`delivery_fee = 0`); lat/lng coordinates are used strictly for ETA simulation.
-- **Live Gemini streaming probe:** True incremental streaming (`first_recv_ts < second_emit_ts`) is verified over live HTTP SSE with a scripted `astream()` LLM; a separate live-network Gemini streaming probe was not run in Phase 5 to conserve free-tier quota.
-- **Minor Windows runner cleanup note:** After writing the timestamped eval reports cleanly, `tempfile.TemporaryDirectory()` raised a non-data `PermissionError [WinError 32]` on exit due to a lingering SQLite handle in the test server thread.

@@ -124,6 +124,10 @@ def test_consent_classifier_matrix():
         "no",
         "nope",
         "no, don't place it",
+        "no, edit the order",
+        "no, change it and place the order",
+        "no edit, place it",
+        "no change, order it",
         "no problem, swap it",
         "cancel",
         "swap it",
@@ -131,7 +135,19 @@ def test_consent_classifier_matrix():
         "actually change it",
     ):
         assert classify_user_reply(no_text) == "negative", no_text
-    for amb_text in ("yes?", "how spicy is it?", "looks nice", "hmmm", "tell me more", ""):
+    for amb_text in (
+        "yes?",
+        "how spicy is it?",
+        "can i order",
+        "may i confirm",
+        "can we place it",
+        "done",
+        "i am done",
+        "looks nice",
+        "hmmm",
+        "tell me more",
+        "",
+    ):
         assert classify_user_reply(amb_text) == "ambiguous", amb_text
 
 
@@ -704,6 +720,17 @@ async def test_chat_stated_allergens_diet_jain_unstick_and_preview_profile_budge
     ]
     assert "extra_allergens" not in _extract_constraints("no problem, go ahead", {})
 
+    # Phase 1 CHECKPOINT regressions: mixed veg/nonveg, single-meat exclusion, negated chicken
+    assert "veg_only" not in _extract_constraints("no chicken, get mutton", {})
+    assert "veg_only" not in _extract_constraints("no chicken, get mutton", {"veg_only": True})
+    assert "veg_only" not in _extract_constraints("without chicken, give me fish", {})
+    assert "veg_only" not in _extract_constraints("veg for wife + chicken for me", {})
+    assert "veg_only" not in _extract_constraints("veg for my wife and chicken for me", {})
+    assert _extract_constraints("don't add any chicken", {"veg_only": True}).get("veg_only") is True
+    assert _extract_constraints("dont add any chicken", {"veg_only": True}).get("veg_only") is True
+    assert _extract_constraints("do not order chicken", {"veg_only": True}).get("veg_only") is True
+    assert _extract_constraints("no meat, please", {}).get("veg_only") is True
+
     # Live MCP agent_chat_guard: nonveg profile with NO profile allergens
     user, tok = _new_user_and_token(base_url, sf, diet="nonveg", allergens=[], city="Bengaluru")
     # Set default_budget=300 via PATCH /api/profile for Issue 4 check
@@ -773,20 +800,81 @@ async def test_chat_stated_allergens_diet_jain_unstick_and_preview_profile_budge
     assert prev_out["exceeds_profile_budget"] is True
     assert "300" in (prev_out["profile_budget_warning"] or "")
 
-    # Issue 3: Natural confirmation "no problem, go ahead" succeeds in placing order!
+    # Issue 3 + Phase 2 over-budget gate:
+    # First affirmative ("no problem, go ahead") is classified affirmative (not negative!),
+    # advances budget_ack_stage -> reconfirm_requested, and MUST pause once before placing.
     conf_id = rj2["state"]["pending_confirmation_id"]
+    assert rj2["state"]["pending_requires_budget_reconfirm"] is True
+    assert rj2["state"]["budget_ack_stage"] == "warned"
     llm_j3 = _ScriptedLLM(
         [
             AIMessage(content="", tool_calls=[{"name": "place_order", "args": {"confirmation_id": conf_id}, "id": "j4"}]),
-            AIMessage(content="Order placed!"),
+            AIMessage(content="Double-checking: ₹858 exceeds your default budget of ₹300. Are you sure?"),
         ]
     )
     with sf() as db:
         rj3 = await run_genie_turn(
             db, user_j, message="no problem, go ahead", bearer_token=tok_j, conversation_id=rj1["conversation_id"], mcp_url=mcp_url, llm=llm_j3
         )
-    assert rj3["state"]["last_order_id"] is not None
-    assert rj3["cart"]["items"] == []
+    assert rj3["tool_calls"][0]["is_error"] is True
+    assert rj3["tool_calls"][0]["output"]["code"] == "BUDGET_RECONFIRM_REQUIRED"
+    assert rj3["state"]["budget_ack_stage"] == "reconfirm_requested"
+    assert rj3["state"].get("last_order_id") is None
+
+    # Second affirmative places the over-budget order cleanly
+    llm_j4 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "place_order", "args": {"confirmation_id": conf_id}, "id": "j5"}]),
+            AIMessage(content="Order placed!"),
+        ]
+    )
+    with sf() as db:
+        rj4 = await run_genie_turn(
+            db, user_j, message="yes, place it", bearer_token=tok_j, conversation_id=rj1["conversation_id"], mcp_url=mcp_url, llm=llm_j4
+        )
+    assert rj4["state"]["last_order_id"] is not None
+    assert rj4["state"]["budget_ack_stage"] == "none"
+    assert rj4["cart"]["items"] == []
+
+    # 4. Combined over-default-budget (₹300) AND high-value (>₹2,000): still takes only 2 confirms (not 3)!
+    user_cb, tok_cb = _new_user_and_token(base_url, sf, diet="veg", allergens=[], city="Bengaluru")
+    httpx2.patch(f"{base_url}/api/profile", headers={"Authorization": f"Bearer {tok_cb}"}, json={"budget": 300}, timeout=5.0)
+    llm_cb1 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D0001", "quantity": 7}, "id": "cb1"}]),
+            AIMessage(content="", tool_calls=[{"name": "preview_order", "args": {}, "id": "cb2"}]),
+            AIMessage(content="Total ₹2,401 exceeds both your ₹300 budget and ₹2,000."),
+        ]
+    )
+    with sf() as db:
+        rcb1 = await run_genie_turn(db, user_cb, message="order 7 D0001", bearer_token=tok_cb, mcp_url=mcp_url, llm=llm_cb1)
+    cb_conf = rcb1["state"]["pending_confirmation_id"]
+    assert rcb1["state"]["high_value_ack_stage"] == "warned"
+    assert rcb1["state"]["budget_ack_stage"] == "warned"
+
+    llm_cb2 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "place_order", "args": {"confirmation_id": cb_conf}, "id": "cb3"}]),
+            AIMessage(content="Double-checking both warnings."),
+        ]
+    )
+    with sf() as db:
+        rcb2 = await run_genie_turn(db, user_cb, message="yes", bearer_token=tok_cb, conversation_id=rcb1["conversation_id"], mcp_url=mcp_url, llm=llm_cb2)
+    assert rcb2["tool_calls"][0]["output"]["code"] == "BUDGET_RECONFIRM_REQUIRED"
+    assert rcb2["state"]["high_value_ack_stage"] == "reconfirm_requested"
+    assert rcb2["state"]["budget_ack_stage"] == "reconfirm_requested"
+
+    llm_cb3 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "acknowledge_high_value_order", "args": {"confirmation_id": cb_conf}, "id": "cb4"}]),
+            AIMessage(content="", tool_calls=[{"name": "place_order", "args": {"confirmation_id": cb_conf}, "id": "cb5"}]),
+            AIMessage(content="Order placed!"),
+        ]
+    )
+    with sf() as db:
+        rcb3 = await run_genie_turn(db, user_cb, message="yes definitely", bearer_token=tok_cb, conversation_id=rcb1["conversation_id"], mcp_url=mcp_url, llm=llm_cb3)
+    assert rcb3["state"]["last_order_id"] is not None
+    assert rcb3["cart"]["items"] == []
 
     # 4. Existing unsafe item in cart blocked from preview_order after chat-stated allergy
     user_p, tok_p = _new_user_and_token(base_url, sf, diet="nonveg", allergens=[], city="Bengaluru")

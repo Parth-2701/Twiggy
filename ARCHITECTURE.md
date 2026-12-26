@@ -42,7 +42,7 @@ Twiggy Genie is a safety-first, MCP-native food-commerce platform built around t
 ### 2. Authoritative Policy Engine (`backend/app/services/policy_engine.py`)
 Enforced across menu filtering, `add_to_cart`, `update_cart_item`, `preview_order`, `acknowledge_high_value_order`, and atomic `place_order`:
 - **Diet & strict Jain:** `veg` → `veg`; `jain` (or `jain_only=true`) → `veg AND jain_friendly=true`; `eggetarian` → `veg|egg`; `nonveg` → all.
-- **Allergen normalization:** Normalizes aliases (`peanuts`→`peanut`, `tree nuts`/`cashew`/`almond`→`tree_nut`, `milk`/`lactose`/`paneer`/`butter`→`dairy`, `eggs`→`egg`, `prawns`/`shrimp`/`crab`→`shellfish`, `wheat`→`gluten`, `soya`→`soy`).
+- **Allergen normalization (fail-closed):** Normalizes separators (`_`/`-` → space) and expands `"nut"`/`"nuts"`/`"mixed nuts"` → `["peanut", "tree_nut"]`, plus common aliases across all 7 tracked categories (`dairy`, `egg`, `gluten`, `peanut`, `shellfish`, `soy`, `tree_nut`). `normalize_allergens(..., strict=True)` rejects unknown/typo strings with `422 UNSUPPORTED_ALLERGEN` on `/api/eval/token`, `/api/auth/signup`, and `PATCH /api/profile`; `strict=False` keeps legacy DB row reads non-crashing. Untracked allergens mentioned in chat trigger an honest warning (never falsely claimed safe).
 - **City scoping:** Enforces `restaurant.city == user.city` (`WRONG_CITY`).
 - **Closed restaurants:** Always rejects `is_open=false` (`RESTAURANT_CLOSED`) on mutations while allowing read-only menu browsing with `accepting_orders: false`. Overnight IST `open_hours` (`18:00-02:00`) checking is implemented behind `ENFORCE_OPEN_HOURS` (default `false`).
 - **Aggregate active budget (`carts.active_budget`):**
@@ -50,7 +50,8 @@ Enforced across menu filtering, `add_to_cart`, `update_cart_item`, `preview_orde
   - Set via optional `max_total` on `add_to_cart` / `update_cart_item` or `PATCH /api/cart/budget`.
   - Stored in nullable `carts.active_budget` (migration `a1b2c3d4e5f6`).
   - Hard-enforced across projected aggregate totals on every mutation and checkout (`BUDGET_EXCEEDED`).
-  - Passing a higher `max_total` cannot silently loosen an active budget (`min(current, requested)`); preserved across single-item removal/swaps and reset on `clear_cart`, explicit `PATCH /api/cart/budget`, or order placement.
+  - Passing a higher `max_total` on direct REST/MCP `add_to_cart` / `update_cart_item` cannot silently loosen an active budget (`min(current, requested)`). In Genie chat, an explicit `HumanMessage` raising the budget (e.g. `"under 400"` → `"under 800"`) updates `carts.active_budget` via trusted `set_cart_budget()`.
+  - `preview_order` also returns `profile_budget`, `exceeds_profile_budget`, and `profile_budget_warning` (soft warning for external API clients; extra confirmation turn enforced in Genie's `agent_approval_gate`).
 - **Empty allergen disclaimer:** 875 dishes have `allergens: []` — means no listed allergens, not a cross-contamination guarantee.
 
 ### 3. Confirmation ID & High-Value (`> ₹2,000`) Gate (`backend/app/services/order_service.py`)
@@ -65,11 +66,17 @@ Eight restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118
 - Single-pass LangGraph (`START → agent ⇄ tools → END`), `MAX_TOOL_ITERATIONS=8`.
 - **Clean turn-boundary history:** Persists only alternating `HumanMessage` ↔ plain-text `AIMessage` turns between requests (raw tool JSON stays in-turn and in `agent_events`), avoiding Gemini `400 INVALID_ARGUMENT` turn-order errors and cutting input tokens.
 - **Deterministic approval gate (`run_tools_node`):**
-  - `classify_user_reply()` classifies each user message as `affirmative | negative | ambiguous` (negative/edit phrases always outrank affirmatives; questions default to `ambiguous`).
+  - `classify_user_reply()` is strictly deterministic (no LLM consent classifier). Harmless idioms (`"no problem"`, `"no worries"`, `"no issue"`) are stripped before checking negative/edit markers (`"no, edit the order"`, `"no, change it and place the order"`, `"yes, wait, make it two"` all return `negative`; `"can i order"`, `"may i confirm"`, `"done"` return `ambiguous`). Natural English and Hinglish confirmations (`"confirm the order"`, `"yes go ahead and place it"`, `"haan kar do"`) return `affirmative`.
   - `_check_gate()` blocks `place_order` and `acknowledge_high_value_order` unless a prior-turn `pending_confirmation_id` exists, no preview/cart edit occurred in this turn, `confirmation_id` matches verbatim, preview is unexpired, and `reply_class == "affirmative"`.
-  - High-value (`> ₹2,000`) orders enforce the 3-turn stage machine (`warned` → `reconfirm_requested` → `acknowledged` → placed).
+  - High-value (`> ₹2,000`) and over-default-budget (`exceeds_profile_budget=true`) orders enforce a 2-confirm stage machine (`warned` → `reconfirm_requested` → placed, with `acknowledge_high_value_order` required above `₹2,000`). Dual-warning orders advance both stages together so only one extra confirmation is needed.
   - Negative replies invalidate pending approvals; ambiguous replies block checkout while preserving the preview.
-  - Active request constraints (`active_budget`, `max_eta`, `min_spice`, `jain_only`) are extracted deterministically and injected into `add_to_cart` / `update_cart_item`.
+  - Constraint extraction & enforcement:
+    - `active_budget` (3-tier: explicit currency/`budget` → Hinglish `ke andar` → bare comparator excluding units/food nouns and `< min(Dish.price)`) is injected into `add_to_cart` / `update_cart_item`.
+    - `jain_only` is injected into `search_restaurants` / `get_menu` / `add_to_cart` (cleared cleanly on positive non-veg/egg or explicit non-Jain switches).
+    - `veg_only` is injected into `search_restaurants` / `get_menu` and enforced by `agent_chat_guard` on `add_to_cart` / `preview_order` / `place_order` (cleared on positive non-veg switch; single-meat exclusions like `"no chicken, get mutton"` and negated `"don't add any chicken"` are handled via `_has_positive_term()`).
+    - `extra_allergens` (reusing `_ALLERGEN_SYNONYMS`) are strictly additive per conversation and enforced by `agent_chat_guard`.
+    - `max_eta` is passed as a prompt hint only (not injected into cart tools). `min_spice` / `max_spice` are chosen directly by the LLM via typed tool parameters (no regex guess).
+  - Honest empty-reply / tool-limit fallback (`_build_empty_reply_fallback()`) reports `MAX_TOOL_ITERATIONS` (`8`), the last tool error, and actual cart state instead of claiming `"Done!"`.
 - **True incremental SSE streaming (G1):**
   - Uses `bound_llm.astream()` emitting real text deltas before completion (tool-call chunks stay silent).
   - Retries/falls back (`gemini-3.5-flash-lite` → `gemini-3.1-flash-lite`) only **before** any token delta is emitted.
@@ -78,7 +85,7 @@ Eight restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118
 
 ### 6. Preference Memory (G2) & Live Order Tracking (G3)
 - **G2 (`get_user_preferences` / `GET /api/orders/preferences` / MCP `get_past_preferences`):** Pure SQL aggregation over the authenticated user's non-cancelled `orders`/`order_items`. Revalidates every remembered dish live against restaurant availability, city, diet/Jain/allergens, and optional `max_price`/`max_eta`. Returns `has_history=false` honestly for first-time users.
-- **G3 (`GET /api/orders/{order_id}/stream`):** Authenticated SSE endpoint reusing `advance_order_status()` and `OrderStatusEvent`. Uses `Authorization: Bearer` (via `fetch` + `ReadableStream`), supports `Last-Event-ID` resume/dedup, closes on terminal states (`DELIVERED`, `CANCELLED`), and pushes status messages straight into `ChatPanel.tsx`. `OrdersPanel.tsx` keeps polling as a secondary fallback.
+- **G3 (`GET /api/orders/{order_id}/stream`):** Authenticated SSE endpoint reusing `advance_order_status()` and `OrderStatusEvent` (backed by unique constraint `uq_order_status_events_order_status` in migration `b2c3d4e5f6a7` plus atomic conditional `UPDATE` on `orders.status` and `IntegrityError` handling for SQLite/PostgreSQL concurrency safety). Uses `Authorization: Bearer` (via `fetch` + `ReadableStream`), supports `Last-Event-ID` resume/dedup, closes on terminal states (`DELIVERED`, `CANCELLED`), and pushes status messages straight into `ChatPanel.tsx`. `ChatPanel` stays mounted via CSS `hidden` across tab switches so conversation history, draft input, and SSE streams persist cleanly. `CartPanel` enforces a two-click confirmation step for high-value (`> ₹2,000`) and over-default-budget previews; `ChatPanel` renders bold, italic, inline code, and bullets safely as React elements (no `dangerouslySetInnerHTML`). `OrdersPanel.tsx` keeps polling as a secondary fallback.
 
 ### 7. ETA Formula & Pricing
 ```text
@@ -95,6 +102,7 @@ total          = sum(dish.price * quantity)               (delivery_fee = 0)
 
 ### 9. Deployment Blueprint (Not Yet Deployed)
 - **Database:** Neon PostgreSQL free tier (`DATABASE_URL`).
-- **Backend + `/mcp`:** Render free Docker web service (`backend/Dockerfile`, `render.yaml`).
+- **Backend + `/mcp`:** Render free Docker web service (`backend/Dockerfile`, `render.yaml` declaring `ALLOWED_HOSTS`, `MCP_BASE_URL`, and `CORS_ORIGINS`).
 - **Frontend:** Vercel free tier (`frontend/`, set `NEXT_PUBLIC_API_URL`, add exact Vercel origin to backend `CORS_ORIGINS`).
+- **MCP Client Config:** Ready-to-import [`mcp.json`](mcp.json) template (placeholder token only).
 - **LLM:** Google AI Studio free tier (`GEMINI_API_KEY`).

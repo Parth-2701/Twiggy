@@ -206,12 +206,13 @@ _NON_JAIN_SWITCH_PATTERN = re.compile(
     r"\b(?:not\s+jain|non[\s-]?jain|regular\s+veg|normal\s+veg|no\s+longer\s+jain)\b",
     re.IGNORECASE,
 )
+# Match explicit vegetarian / meat-free declarations — NOT excluding one single meat
+# (e.g. "no chicken, get mutton" or "without chicken, give me fish").
 _VEG_HIGH_PATTERN = re.compile(
     r"\b(?:"
     r"(?:i\s*(?:am|'m)\s+(?:a\s+)?|strictly\s+|only\s+|pure\s+|just\s+|want\s+)?"
     r"(?<!non[\s-])(?<!not\s)(?<!not\sa\s)veg(?:etarian)?"
-    r"|no\s+(?:meat|chicken|mutton|fish|non[\s-]?veg(?:etarian)?)"
-    r"|without\s+(?:meat|chicken|mutton|fish|non[\s-]?veg(?:etarian)?)"
+    r"|(?:no|without)\s+(?:non[\s-]?veg(?:etarian)?|meat)"
     r")\b",
     re.IGNORECASE,
 )
@@ -219,18 +220,34 @@ _VEG_NEGATED_PATTERN = re.compile(
     r"\b(?:not\s+(?:a\s+)?veg(?:etarian)?|no\s+longer\s+veg(?:etarian)?|non[\s-]?veg(?:etarian)?)\b",
     re.IGNORECASE,
 )
-_NONVEG_SWITCH_PATTERN = re.compile(
-    r"(?<!no\s)(?<!without\s)(?<!avoid\s)(?<!skip\s)(?<!allergic to\s)(?<!allergy to\s)(?<!don't eat\s)(?<!dont eat\s)(?<!don't want\s)(?<!dont want\s)(?<!cannot eat\s)(?<!can't eat\s)(?<!can't have\s)(?<!cannot have\s)"
+_NONVEG_TERM_PATTERN = re.compile(
     r"\b(?:chicken|mutton|lamb|fish|prawn|prawns|shrimp|crab|seafood|beef|pork|meat|keema|kebab|non[\s-]?veg(?:etarian)?)\b"
-    r"(?!\s+(?:free|allergy|intolerant|intolerance))",
+    r"(?!\s*[-_]?(?:free|allergy|intolerant|intolerance))",
     re.IGNORECASE,
 )
-_EGG_POSITIVE_PATTERN = re.compile(
-    r"(?<!no\s)(?<!without\s)(?<!avoid\s)(?<!skip\s)(?<!allergic to\s)(?<!allergy to\s)(?<!don't eat\s)(?<!dont eat\s)(?<!don't want\s)(?<!dont want\s)(?<!cannot eat\s)(?<!can't eat\s)(?<!can't have\s)(?<!cannot have\s)"
+_EGG_TERM_PATTERN = re.compile(
     r"\b(?:egg|eggs|omelette|omelet|bhurji|eggetarian)\b"
-    r"(?!\s+(?:free|allergy|intolerant|intolerance)|less)",
+    r"(?!\s*[-_]?(?:free|allergy|intolerant|intolerance)|less)",
     re.IGNORECASE,
 )
+_NEGATION_PREFIX_RE = re.compile(
+    r"\b(?:no|not|without|avoid|skip|remove|exclude|minus|except|drop|"
+    r"allergic\s+to|allergy\s+(?:to|for|with)|intolerant\s+to|sensitive\s+to|"
+    r"don'?t|do\s+not|can'?t|cannot|won'?t|never|nahi|bina|mat)\b"
+    r"(?:\s+(?:want|eat|have|add|put|include|give|get|order|use|like|bring|"
+    r"any|some|the|a|an|my|me|us|dish|dishes|items?)){0,4}\s*$",
+    re.IGNORECASE,
+)
+
+
+def _has_positive_term(text: str, pattern: re.Pattern[str]) -> bool:
+    """Return True if pattern matches at least once without a negation prefix in the same clause."""
+    for m in pattern.finditer(text or ""):
+        prefix = text[max(0, m.start() - 60) : m.start()]
+        if _NEGATION_PREFIX_RE.search(prefix):
+            continue
+        return True
+    return False
 _ALLERGEN_TERM_ALT = "|".join(
     re.escape(k).replace(r"\ ", r"[\s_-]+")
     for k in sorted(_ALLERGEN_SYNONYMS.keys(), key=len, reverse=True)
@@ -272,10 +289,6 @@ _HARMLESS_NO_IDIOMS = (
     "no hesitation",
     "no objection",
     "no objections",
-    "no change",
-    "no changes",
-    "no edit",
-    "no edits",
 )
 
 _AFFIRMATIVE_SOLO = {
@@ -321,7 +334,7 @@ _AFFIRMATIVE_SOLO = {
 _AFFIRMATIVE_ACTION_RE = re.compile(
     r"\b(?:place|confirm|confirmed|proceed|go\s+ahead|book|order|approve|approved|"
     r"do\s+it|send\s+it|lock\s+it\s+in|kar\s+do|kardo|kar\s+de|karde|kar\s+dijiye|"
-    r"bhej\s+do|manga\s+lo|done)\b",
+    r"bhej\s+do|manga\s+lo)\b",
     re.IGNORECASE,
 )
 _AFFIRMATIVE_ALLOWED_FILLER_RE = re.compile(
@@ -329,35 +342,19 @@ _AFFIRMATIVE_ALLOWED_FILLER_RE = re.compile(
     r"sounds|looks|good|all|definitely|absolutely|totally|really|of|course|please|pls|plz|"
     r"i|i'm|im|am|we|let's|lets|confirm|confirmed|place|proceed|go|ahead|with|and|then|"
     r"book|order|approve|approved|do|send|lock|in|it|this|that|the|my|for|me|now|right|"
-    r"just|to|you|can|may|haan|haa|han|ha|ji|haanji|hanji|bilkul|chalo|thik|theek|sahi|"
-    r"hai|kar|kardo|de|karde|dijiye|bhej|manga|lo|bhai|yaar|boss|done)+$",
+    r"just|to|you|haan|haa|han|ha|ji|haanji|hanji|bilkul|chalo|thik|theek|sahi|"
+    r"hai|kar|kardo|de|karde|dijiye|bhej|manga|lo|bhai|yaar|boss)+$",
     re.IGNORECASE,
 )
 
 
-def _has_hard_negative(text: str) -> bool:
-    """Return True if text contains a genuine negative/edit/hesitation marker."""
-    cleaned = re.sub(r"[^\w\s']", " ", (text or "").strip().lower())
-    cleaned = " ".join(cleaned.split())
-    if not cleaned:
-        return False
-    for idiom in _HARMLESS_NO_IDIOMS:
-        cleaned = re.sub(rf"\b{re.escape(idiom)}\b", " ", cleaned)
-    cleaned = " ".join(cleaned.split())
-    for marker in _NEGATIVE_MARKERS:
-        if re.search(rf"\b{re.escape(marker)}\b", cleaned):
-            return True
-    return False
-
-
 def classify_user_reply(text: str) -> str:
-    """Classify a user reply as 'affirmative', 'negative', or 'ambiguous'.
+    """Deterministically classify a user reply as 'affirmative', 'negative', or 'ambiguous'.
 
-    Strips harmless idioms ('no problem', 'no worries', 'no changes') before checking
-    negative/edit markers, accepts natural English and Hinglish confirmation phrases
+    Strips harmless idioms ('no problem', 'no worries', 'no issue') before checking
+    negative/edit markers and accepts natural English and Hinglish confirmation phrases
     (e.g. 'confirm the order', 'yes go ahead and place it', 'haan kar do',
-    'no problem, go ahead'), and leaves unusual non-negative replies as 'ambiguous'
-    so run_genie_turn can optionally resolve them with a single live Gemini call.
+    'no problem, go ahead'). Questions and uncertain/edit replies fail closed.
     """
     raw = (text or "").strip().lower()
     if not raw or "?" in raw:
@@ -374,7 +371,7 @@ def classify_user_reply(text: str) -> str:
         without_idioms = re.sub(rf"\b{re.escape(idiom)}\b", " ", without_idioms)
     without_idioms = " ".join(without_idioms.split())
 
-    # Genuine negative / edit intent always wins ("yes, wait, make it two").
+    # Genuine negative / edit intent always wins ("yes, wait, make it two", "no, edit the order").
     for marker in _NEGATIVE_MARKERS:
         if re.search(rf"\b{re.escape(marker)}\b", without_idioms):
             return "negative"
@@ -397,42 +394,6 @@ def classify_user_reply(text: str) -> str:
         return "affirmative"
 
     return "ambiguous"
-
-
-async def _classify_ambiguous_reply_with_llm(text: str, pending_total: Any) -> str:
-    """Resolve unusual confirmation phrasing using a single tiny Gemini call when a preview is pending.
-
-    Only called when deterministic classify_user_reply() returned 'ambiguous' AND there are
-    no question marks or hard negative/edit markers. Fails closed to 'ambiguous'.
-    """
-    if not settings.gemini_api_key or not text.strip():
-        return "ambiguous"
-    if "?" in text or _has_hard_negative(text):
-        return "ambiguous"
-    prompt = (
-        f"A user was shown an order preview (total: ₹{pending_total}) and asked to confirm placing it. "
-        f"Their reply is: {text.strip()!r}\n"
-        "Classify their intent as exactly ONE word:\n"
-        "- AFFIRMATIVE: unambiguous consent to place the order now (English or Hinglish).\n"
-        "- NEGATIVE: refusal, cancellation, hesitation, or request to edit/change anything.\n"
-        "- AMBIGUOUS: compliment, question, off-topic remark, or unclear consent.\n"
-        "Reply with ONLY one word: AFFIRMATIVE, NEGATIVE, or AMBIGUOUS."
-    )
-    try:
-        clf_llm = ChatGoogleGenerativeAI(
-            model=settings.gemini_model,
-            google_api_key=settings.gemini_api_key,
-            temperature=0,
-        )
-        resp = await clf_llm.ainvoke([HumanMessage(content=prompt)])
-        verdict = _message_to_text(resp).strip().upper().split()[0].strip(".,!:")
-        if verdict == "AFFIRMATIVE":
-            return "affirmative"
-        if verdict == "NEGATIVE":
-            return "negative"
-        return "ambiguous"
-    except Exception:
-        return "ambiguous"
 
 
 def _parse_positive_int(raw: str) -> int | None:
@@ -509,13 +470,13 @@ def _extract_constraints(
     # Chat-stated diet constraints with clean unsticking when user switches back
     # (e.g. "something for my jain friend" -> "now chicken for me").
     # Note: DB profile diet is always enforced independently by the backend.
-    has_nonveg_switch = bool(_NONVEG_SWITCH_PATTERN.search(raw))
+    has_nonveg_switch = _has_positive_term(raw, _NONVEG_TERM_PATTERN)
     has_non_jain_switch = bool(_NON_JAIN_SWITCH_PATTERN.search(raw))
-    has_egg_switch = bool(_EGG_POSITIVE_PATTERN.search(raw)) and "egg" not in new_allergens
+    has_egg_switch = _has_positive_term(raw, _EGG_TERM_PATTERN) and "egg" not in new_allergens
     has_jain_req = bool(_JAIN_HIGH_PATTERN.search(raw)) and not has_non_jain_switch
     has_veg_req = bool(_VEG_HIGH_PATTERN.search(raw)) and not bool(_VEG_NEGATED_PATTERN.search(raw))
 
-    if has_nonveg_switch and not has_veg_req:
+    if has_nonveg_switch:
         updated.pop("jain_only", None)
         updated.pop("veg_only", None)
     elif has_non_jain_switch:
@@ -820,6 +781,7 @@ def _update_conv_state_from_turn(
     reply_class: str,
     prior_pending_conf: str | None,
     prior_hv_stage: str,
+    prior_budget_stage: str = "none",
 ) -> dict[str, Any]:
     state = dict(conv_state)
     preview_called_this_turn = False
@@ -827,6 +789,7 @@ def _update_conv_state_from_turn(
     order_placed = False
     cleared_cart = False
     hv_stage = state.get("high_value_ack_stage", "none")
+    budget_stage = state.get("budget_ack_stage", "none")
 
     for ev in trace:
         if ev.get("is_error"):
@@ -842,7 +805,9 @@ def _update_conv_state_from_turn(
             state["pending_total"] = out.get("total")
             state["pending_expires_at"] = out.get("expires_at")
             state["pending_requires_hv"] = bool(out.get("requires_high_value_ack"))
+            state["pending_requires_budget_reconfirm"] = bool(out.get("exceeds_profile_budget"))
             hv_stage = "warned" if state["pending_requires_hv"] else "none"
+            budget_stage = "warned" if state["pending_requires_budget_reconfirm"] else "none"
         elif tname in ("add_to_cart", "update_cart_item", "remove_from_cart", "clear_cart"):
             cart_mutated_this_turn = True
             if tname == "clear_cart":
@@ -859,7 +824,9 @@ def _update_conv_state_from_turn(
                 state["pending_total"] = None
                 state["pending_expires_at"] = None
                 state["pending_requires_hv"] = False
+                state["pending_requires_budget_reconfirm"] = False
                 hv_stage = "none"
+                budget_stage = "none"
         elif tname == "acknowledge_high_value_order" and out.get("high_value_acknowledged"):
             hv_stage = "acknowledged"
         elif tname == "place_order" and out.get("order_id"):
@@ -869,6 +836,7 @@ def _update_conv_state_from_turn(
             state["pending_total"] = None
             state["pending_expires_at"] = None
             state["pending_requires_hv"] = False
+            state["pending_requires_budget_reconfirm"] = False
             state.pop("active_budget", None)
             state.pop("max_eta", None)
             state.pop("min_spice", None)
@@ -876,6 +844,7 @@ def _update_conv_state_from_turn(
             state.pop("veg_only", None)
             state.pop("extra_allergens", None)
             hv_stage = "none"
+            budget_stage = "none"
 
     # Negative reply explicitly invalidates any pending preview/approval
     if (
@@ -889,20 +858,26 @@ def _update_conv_state_from_turn(
         state["pending_total"] = None
         state["pending_expires_at"] = None
         state["pending_requires_hv"] = False
+        state["pending_requires_budget_reconfirm"] = False
         hv_stage = "none"
-    # First affirmative after high-value warning advances stage to 'reconfirm_requested'
+        budget_stage = "none"
+    # First affirmative after warning advances high-value and/or over-budget stage together
+    # so orders that trigger both warnings never require three separate "yes" replies.
     elif (
         reply_class == "affirmative"
         and not preview_called_this_turn
         and not order_placed
         and not cleared_cart
-        and prior_hv_stage == "warned"
         and state.get("pending_confirmation_id") == prior_pending_conf
         and prior_pending_conf
     ):
-        hv_stage = "reconfirm_requested"
+        if prior_hv_stage == "warned":
+            hv_stage = "reconfirm_requested"
+        if prior_budget_stage == "warned":
+            budget_stage = "reconfirm_requested"
 
     state["high_value_ack_stage"] = hv_stage
+    state["budget_ack_stage"] = budget_stage
     if reply_text:
         state["last_reply_preview"] = reply_text[:200]
     return state
@@ -950,7 +925,6 @@ async def run_genie_turn(
     stored = dict(conv.state or {})
     history = _deserialize_messages(stored.get("messages") or [])
     prior_meta = dict(stored.get("meta") or {})
-    meta = _extract_constraints(message, prior_meta, min_dish_price=_get_min_dish_price(db))
     prior_active_budget = prior_meta.get("active_budget")
     meta = _extract_constraints(message, prior_meta, min_dish_price=_get_min_dish_price(db))
     new_active_budget = meta.get("active_budget")
@@ -1006,19 +980,8 @@ async def run_genie_turn(
     prior_pending_expires: str | None = prior_meta.get("pending_expires_at")
     prior_pending_hv: bool = bool(prior_meta.get("pending_requires_hv"))
     prior_hv_stage: str = prior_meta.get("high_value_ack_stage", "none")
-
-    # Only invoke the tiny Gemini intent classifier when a preview is actively pending,
-    # fast-path returned 'ambiguous', and we are running against live Gemini (not mocked tests).
-    if (
-        reply_class == "ambiguous"
-        and prior_pending_conf
-        and llm is None
-        and "?" not in message
-        and not _has_hard_negative(message)
-    ):
-        reply_class = await _classify_ambiguous_reply_with_llm(
-            message, prior_meta.get("pending_total")
-        )
+    prior_pending_budget_reconfirm: bool = bool(prior_meta.get("pending_requires_budget_reconfirm"))
+    prior_budget_stage: str = prior_meta.get("budget_ack_stage", "none")
 
     target_mcp_url = mcp_url or settings.mcp_base_url
     trace: list[dict[str, Any]] = []
@@ -1143,6 +1106,12 @@ async def run_genie_turn(
                 return None
 
             # tname == "place_order"
+            if prior_pending_budget_reconfirm and prior_budget_stage != "reconfirm_requested":
+                return _make_blocked_result(
+                    tname,
+                    "BUDGET_RECONFIRM_REQUIRED",
+                    "This order exceeds your default profile budget. Ask the user to confirm once more before placing the order.",
+                )
             if prior_pending_hv and not (turn_flags["hv_acked"] or prior_hv_stage == "acknowledged"):
                 return _make_blocked_result(
                     tname,
@@ -1322,6 +1291,7 @@ async def run_genie_turn(
         reply_class=reply_class,
         prior_pending_conf=prior_pending_conf,
         prior_hv_stage=prior_hv_stage,
+        prior_budget_stage=prior_budget_stage,
     )
     conv.state = {
         "messages": _serialize_messages(final_messages),

@@ -18,6 +18,7 @@ def build_system_prompt(
     pending_conf = conv_state.get("pending_confirmation_id")
     pending_total = conv_state.get("pending_total")
     hv_stage = conv_state.get("high_value_ack_stage", "none")
+    budget_stage = conv_state.get("budget_ack_stage", "none")
     last_order_id = conv_state.get("last_order_id")
     active_budget = conv_state.get("active_budget")
     max_eta = conv_state.get("max_eta")
@@ -39,6 +40,7 @@ CURRENT CONVERSATION STATE:
 - Pending confirmation_id shown to user in a prior turn: {pending_conf or "none"}
 - Pending order total: {f"₹{pending_total}" if pending_total is not None else "none"}
 - High-value (>₹2,000) re-confirmation stage: {hv_stage}
+- Over-default-budget re-confirmation stage: {budget_stage}
 - Active request budget limit: {f"₹{active_budget}" if active_budget else "none"}
 {f"- Budget update note: {budget_update_note}" + chr(10) if budget_update_note else ""}- Active chat diet / allergen / ETA constraints: veg_only={bool(veg_only)}, jain_only={bool(jain_only)}, extra_allergens={extra_allergens}, max_eta={max_eta or "none"}
 - Last placed order_id: {last_order_id or "none"}
@@ -61,7 +63,10 @@ STRICT OPERATING RULES:
    - Do NOT call clear_cart unless the user explicitly asks to clear/empty the cart or agrees to switch restaurants.
 5. Mandatory confirmation gates:
    - When the user wants to order, add the dish(es) to cart, call preview_order, display the itemized cart preview (restaurant, dish name & ID, qty, unit price, total, ETA, confirmation_id), and STOP to ask for explicit "yes" confirmation. NEVER call place_order in the same turn as preview_order.
-   - If preview_order returns exceeds_profile_budget=true (profile_budget_warning is present), prominently display that the order total (₹X) exceeds their default profile budget (₹Y) and explicitly ask whether they still want to proceed before placing the order.
+   - If preview_order returns exceeds_profile_budget=true (profile_budget_warning is present), prominently display that the order total (₹X) exceeds their default profile budget (₹Y) and require an extra confirmation:
+     * Stage "warned" -> when the user says yes once, ASK AGAIN explicitly ("Double-checking: this order is ₹X, which exceeds your default budget of ₹Y. Are you sure you want to place it?"). Do NOT place the order yet.
+     * Stage "reconfirm_requested" -> when the user confirms a second time, call place_order(confirmation_id).
+     * If the order also exceeds ₹2,000, combine both warnings into the single extra confirmation ask.
    - For orders <= ₹2,000: call place_order(confirmation_id) ONLY after the user explicitly confirms the shown pending confirmation_id in a subsequent turn.
    - For high-value orders (> ₹2,000):
      * Stage "none" -> show preview with clear warning that total exceeds ₹2,000 and ask the user to confirm.
