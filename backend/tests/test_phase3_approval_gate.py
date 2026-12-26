@@ -280,10 +280,9 @@ async def test_high_value_3_turn_gate_and_budget_propagation(live_env):
     assert t2["tool_calls"][1]["output"]["code"] == "HIGH_VALUE_ACK_REQUIRED"
     assert t2["state"]["high_value_ack_stage"] == "reconfirm_requested"
 
-    # Turn 3: Second "yes" -> ack then place_order succeed!
+    # Turn 3: Second "yes" -> trusted backend code records human ack and place_order succeeds!
     llm_t3 = _ScriptedLLM(
         [
-            AIMessage(content="", tool_calls=[{"name": "acknowledge_high_value_order", "args": {"confirmation_id": hv_conf}, "id": "h6"}]),
             AIMessage(content="", tool_calls=[{"name": "place_order", "args": {"confirmation_id": hv_conf}, "id": "h7"}]),
             AIMessage(content="Order placed!"),
         ]
@@ -601,10 +600,9 @@ async def test_multi_turn_budget_raise_keeps_mcp_locked_and_2000_cap_intact(live
     assert r7["tool_calls"][1]["output"]["code"] == "HIGH_VALUE_ACK_REQUIRED"
     assert r7["state"]["high_value_ack_stage"] == "reconfirm_requested"
 
-    # Turn 8: Second "yes definitely" -> places order!
+    # Turn 8: Second "yes definitely" -> trusted backend code records human ack & places order!
     llm8 = _ScriptedLLM(
         [
-            AIMessage(content="", tool_calls=[{"name": "acknowledge_high_value_order", "args": {"confirmation_id": hv_conf}, "id": "m10"}]),
             AIMessage(content="", tool_calls=[{"name": "place_order", "args": {"confirmation_id": hv_conf}, "id": "m11"}]),
             AIMessage(content="Order placed!"),
         ]
@@ -866,7 +864,6 @@ async def test_chat_stated_allergens_diet_jain_unstick_and_preview_profile_budge
 
     llm_cb3 = _ScriptedLLM(
         [
-            AIMessage(content="", tool_calls=[{"name": "acknowledge_high_value_order", "args": {"confirmation_id": cb_conf}, "id": "cb4"}]),
             AIMessage(content="", tool_calls=[{"name": "place_order", "args": {"confirmation_id": cb_conf}, "id": "cb5"}]),
             AIMessage(content="Order placed!"),
         ]
@@ -890,3 +887,165 @@ async def test_chat_stated_allergens_diet_jain_unstick_and_preview_profile_budge
     assert rp["tool_calls"][0]["is_error"] is True
     assert rp["tool_calls"][0]["output"]["code"] == "ALLERGEN_VIOLATION"
     assert rp["tool_calls"][0]["output"]["blocked_by"] == "agent_chat_guard"
+
+
+@pytest.mark.anyio
+async def test_cart_preview_always_displayed_before_arming_approval(live_env) -> None:
+    from app.agent.graph import _reply_shows_preview, _update_conv_state_from_turn
+    from app.database.models import Conversation
+
+    base_url, sf = live_env
+    mcp_url = f"{base_url}/mcp"
+    user, tok = _new_user_and_token(base_url, sf, diet="veg", allergens=[], city="Bengaluru")
+
+    # 1. Lazy reply "Added to your cart." after preview_order MUST have authoritative preview appended
+    llm_lazy = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D0001", "quantity": 1}, "id": "pv1"}]),
+            AIMessage(content="", tool_calls=[{"name": "preview_order", "args": {}, "id": "pv2"}]),
+            AIMessage(content="Added to your cart."),
+        ]
+    )
+    with sf() as db:
+        r1 = await run_genie_turn(db, user, message="add D0001", bearer_token=tok, mcp_url=mcp_url, llm=llm_lazy)
+        conf_id = r1["state"]["pending_confirmation_id"]
+        assert conf_id is not None
+        assert "Added to your cart." in r1["reply"]
+        assert "**Cart Preview**" in r1["reply"]
+        assert "Chaat Hub 1" in r1["reply"]
+        assert "D0001" in r1["reply"]
+        assert "343" in r1["reply"]
+        assert conf_id in r1["reply"]
+        conv = db.get(Conversation, r1["conversation_id"])
+        assert conv is not None
+        assert "**Cart Preview**" in conv.state["messages"][-1]["content"]
+
+    # 2. Complete LLM preview reply must NOT get a duplicate "**Cart Preview**" block appended
+    prev_out = r1["tool_calls"][1]["output"]
+    full_reply = (
+        f"Preview from {prev_out['restaurant']['name']}: "
+        f"{prev_out['items'][0]['name']} x1 = ₹{prev_out['total']}, "
+        f"ETA {prev_out['eta_minutes']} min, ID: {prev_out['confirmation_id']}"
+    )
+    assert _reply_shows_preview(full_reply, prev_out) is True
+    assert _reply_shows_preview("Added to your cart.", prev_out) is False
+
+    # 3. Direct defense-in-depth: _update_conv_state_from_turn never arms on unshown preview
+    disarmed = _update_conv_state_from_turn(
+        {},
+        r1["tool_calls"],
+        "add D0001",
+        "Added to your cart.",
+        reply_class="ambiguous",
+        prior_pending_conf=None,
+        prior_hv_stage="none",
+    )
+    assert disarmed.get("pending_confirmation_id") is None
+
+    # 4. Cart mutation AFTER preview_order in the same turn clears pending_confirmation_id
+    user2, tok2 = _new_user_and_token(base_url, sf, diet="veg", allergens=[], city="Bengaluru")
+    httpx2.post(f"{base_url}/api/cart/items", headers={"Authorization": f"Bearer {tok2}"}, json={"dish_id": "D0001", "quantity": 1}, timeout=5.0)
+    llm_stale = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "preview_order", "args": {}, "id": "ps1"}]),
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D0001", "quantity": 1}, "id": "ps2"}]),
+            AIMessage(content="Added another one."),
+        ]
+    )
+    with sf() as db:
+        rs = await run_genie_turn(db, user2, message="preview and add one more", bearer_token=tok2, mcp_url=mcp_url, llm=llm_stale)
+    assert rs["state"].get("pending_confirmation_id") is None
+    assert "**Cart Preview**" not in rs["reply"]
+
+
+@pytest.mark.anyio
+async def test_chat_allergen_connectors_hinglish_and_followup(live_env):
+    from app.agent.graph import _extract_chat_allergens, _extract_constraints
+    from app.database.models import Dish, Restaurant
+    from sqlalchemy import select
+
+    base_url, sf = live_env
+    mcp_url = f"{base_url}/mcp"
+
+    # Multi-allergen English connectors
+    assert _extract_chat_allergens("I am allergic to peanuts and also shellfish") == ["peanut", "shellfish"]
+    assert _extract_chat_allergens("I'm allergic to peanuts, and also shellfish") == ["peanut", "shellfish"]
+    assert _extract_chat_allergens("no peanuts, plus shellfish") == ["peanut", "shellfish"]
+    assert _extract_chat_allergens("I'm allergic to peanuts as well as shellfish") == ["peanut", "shellfish"]
+    assert _extract_chat_allergens("avoid peanuts along with dairy and eggs") == ["dairy", "egg", "peanut"]
+    assert _extract_chat_allergens("no peanuts and also no shellfish") == ["peanut", "shellfish"]
+    # Positive control: "keep" must NOT become a restriction
+    assert _extract_chat_allergens("no peanuts, keep shellfish") == ["peanut"]
+    assert _extract_chat_allergens("no peanuts, but shellfish is fine") == ["peanut"]
+
+    # Hinglish / Hindi prefix and suffix negations
+    assert _extract_chat_allergens("Peanut nahi chahiye") == ["peanut"]
+    assert _extract_chat_allergens("peanuts nahi") == ["peanut"]
+    assert _extract_chat_allergens("peanuts nahi chahiye mujhe") == ["peanut"]
+    assert _extract_chat_allergens("bina peanut ke") == ["peanut"]
+    assert _extract_chat_allergens("peanut mat daalna") == ["peanut"]
+    assert _extract_chat_allergens("dairy nahi chahiye, shellfish bhi nahi") == ["dairy", "shellfish"]
+    assert _extract_chat_allergens("peanut aur shellfish nahi chahiye") == ["peanut", "shellfish"]
+    assert _extract_chat_allergens("mujhe peanut se allergy hai") == ["peanut"]
+    assert _extract_chat_allergens("peanut avoid karo") == ["peanut"]
+
+    # Negative controls (no trigger phrase, no allergy question)
+    assert _extract_chat_allergens("Peanuts and also shellfish") == []
+    assert _extract_chat_allergens("add peanut chikki") == []
+    assert _extract_chat_allergens("extra peanuts") == []
+    assert _extract_chat_allergens("no problem, go ahead") == []
+
+    # Bare follow-up answer right after Genie asked about allergies
+    q_allergy = "Do you have any allergies or dietary restrictions?"
+    assert _extract_chat_allergens("Peanuts and also shellfish", prev_ai_message=q_allergy) == ["peanut", "shellfish"]
+    assert _extract_chat_allergens("dairy", prev_ai_message=q_allergy) == ["dairy"]
+    assert _extract_chat_allergens("None", prev_ai_message=q_allergy) == []
+    assert _extract_chat_allergens("No, add peanut chikki", prev_ai_message=q_allergy) == []
+    assert _extract_chat_allergens("I love peanuts", prev_ai_message=q_allergy) == []
+    # Unrelated question must NOT trigger bare allergen capture
+    assert _extract_chat_allergens("Peanuts and also shellfish", prev_ai_message="What would you like to order?") == []
+
+    # Allergen-captured nonveg terms (prawns/shellfish) must NOT unstick veg_only/jain_only
+    m1 = _extract_constraints("allergic to peanuts and also prawns", {"veg_only": True, "jain_only": True})
+    assert m1["extra_allergens"] == ["peanut", "shellfish"]
+    assert m1.get("veg_only") is True
+    assert m1.get("jain_only") is True
+    m2 = _extract_constraints("prawn nahi chahiye", {"veg_only": True})
+    assert m2["extra_allergens"] == ["shellfish"]
+    assert m2.get("veg_only") is True
+    # Explicit nonveg switch alongside allergen restriction still unsticks veg_only
+    m3 = _extract_constraints("allergic to prawns, now chicken for me", {"veg_only": True})
+    assert m3["extra_allergens"] == ["shellfish"]
+    assert "veg_only" not in m3
+
+    # Live MCP end-to-end: follow-up turn after allergy question blocks BOTH peanut & shellfish dishes
+    with sf() as db:
+        open_rests = {
+            r.id: r.city for r in db.scalars(select(Restaurant).where(Restaurant.is_open.is_(True))).all()
+        }
+        all_open_dishes = [d for d in db.scalars(select(Dish)).all() if d.restaurant_id in open_rests]
+        peanut_by_city = {open_rests[d.restaurant_id]: d for d in all_open_dishes if "peanut" in (d.allergens or [])}
+        shellfish_by_city = {open_rests[d.restaurant_id]: d for d in all_open_dishes if "shellfish" in (d.allergens or [])}
+        shared_city = next(c for c in shellfish_by_city if c in peanut_by_city)
+        peanut_dish = peanut_by_city[shared_city]
+        shellfish_dish = shellfish_by_city[shared_city]
+
+    user, tok = _new_user_and_token(base_url, sf, diet="nonveg", allergens=[], city=shared_city)
+    llm1 = _ScriptedLLM([AIMessage(content="Do you have any allergies or dietary restrictions?")])
+    with sf() as db:
+        t1 = await run_genie_turn(db, user, message="hi", bearer_token=tok, mcp_url=mcp_url, llm=llm1)
+
+    llm2 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": peanut_dish.id, "quantity": 1}, "id": "ap1"}]),
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": shellfish_dish.id, "quantity": 1}, "id": "ap2"}]),
+            AIMessage(content="Both dishes blocked due to your peanut and shellfish allergies."),
+        ]
+    )
+    with sf() as db:
+        t2 = await run_genie_turn(
+            db, user, message="Peanuts and also shellfish", bearer_token=tok, conversation_id=t1["conversation_id"], mcp_url=mcp_url, llm=llm2
+        )
+    assert t2["state"]["extra_allergens"] == ["peanut", "shellfish"]
+    assert all(tc["is_error"] and tc["output"]["code"] == "ALLERGEN_VIOLATION" for tc in t2["tool_calls"])
+    assert t2["cart"]["item_count"] == 0

@@ -102,6 +102,16 @@ def test_alembic_migration_upgrade_downgrade_roundtrip(tmp_path: Path, monkeypat
     eng = build_engine(url)
     cols_after = {c["name"] for c in inspect(eng).get_columns("carts")}
     assert "active_budget" in cols_after
+    conf_cols_after = {c["name"] for c in inspect(eng).get_columns("order_confirmations")}
+    assert "requires_budget_ack" in conf_cols_after
+    assert "budget_acknowledged_at" in conf_cols_after
+    eng.dispose()
+
+    command.downgrade(cfg, "b2c3d4e5f6a7")
+    eng = build_engine(url)
+    conf_cols_down = {c["name"] for c in inspect(eng).get_columns("order_confirmations")}
+    assert "requires_budget_ack" not in conf_cols_down
+    assert "budget_acknowledged_at" not in conf_cols_down
     eng.dispose()
 
     command.downgrade(cfg, "cdb6de805608")
@@ -373,3 +383,106 @@ def test_allergen_fail_closed_nut_expansion_and_synonyms(rest_env):
         assert "peanut" in get_allergen_violations(d_peanut, ["nuts", "sesame"])
         assert "tree_nut" in get_allergen_violations(d_tree, ["nuts", "sesame"])
         assert get_allergen_violations(d_peanut, ["sesame"]) == []
+
+
+@pytest.mark.anyio
+async def test_profile_budget_ack_required_over_mcp_and_rest(tmp_path):
+    db_file = tmp_path / "budget_ack.db"
+    eng = build_engine(f"sqlite:///{db_file.as_posix()}")
+    Base.metadata.create_all(eng)
+    testing_session = sessionmaker(bind=eng, autoflush=False, autocommit=False, expire_on_commit=False)
+    with testing_session() as s:
+        seed_database(s)
+
+    orig_auth = mcp_auth_mod.SessionLocal
+    orig_srv = mcp_server_mod.SessionLocal
+    test_app = create_app()
+
+    def _override():
+        with testing_session() as s:
+            yield s
+
+    test_app.dependency_overrides[get_db] = _override
+    mcp_auth_mod.SessionLocal = testing_session
+    mcp_server_mod.SessionLocal = testing_session
+
+    port = _find_free_port()
+    server = uvicorn.Server(uvicorn.Config(test_app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{port}"
+    mcp_url = f"{base_url}/mcp"
+
+    try:
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                if httpx2.get(f"{base_url}/health", timeout=1.0).status_code == 200:
+                    break
+            except Exception:
+                time.sleep(0.1)
+
+        # 1. MCP over-default-budget (₹1,372 > ₹500 profile budget, < ₹2,000 HV threshold)
+        tok = httpx2.post(
+            f"{base_url}/api/eval/token",
+            json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500},
+            timeout=5.0,
+        ).json()["token"]
+        hdrs = {"Authorization": f"Bearer {tok}"}
+
+        async with (await open_mcp_session(mcp_url, tok)) as sess:
+            added, err = _parse_mcp(await sess.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 4}))
+            assert not err and added["total"] == 1372 and added["exceeds_profile_budget"] is True
+
+            prev, err = _parse_mcp(await sess.call_tool("preview_order", {}))
+            assert not err
+            assert prev["exceeds_profile_budget"] is True
+            assert prev["requires_budget_ack"] is True
+            conf_id = prev["confirmation_id"]
+
+            # Direct MCP place_order MUST fail until human REST confirmation
+            blocked, b_err = _parse_mcp(await sess.call_tool("place_order", {"confirmation_id": conf_id}))
+            assert b_err and blocked["code"] == "BUDGET_ACK_REQUIRED"
+
+            # No MCP self-ack tool exists
+            names = {t.name for t in (await sess.list_tools()).tools}
+            assert "acknowledge_high_value_order" not in names
+
+            # Human REST acknowledgement
+            ack = httpx2.post(f"{base_url}/api/orders/{conf_id}/acknowledge", headers=hdrs, timeout=5.0)
+            assert ack.status_code == 200 and ack.json()["budget_acknowledged"] is True
+
+            # Modifying the cart after acknowledgement invalidates the confirmation
+            await sess.call_tool("update_cart_item", {"dish_id": "D0001", "quantity": 3})
+            stale, s_err = _parse_mcp(await sess.call_tool("place_order", {"confirmation_id": conf_id}))
+            assert s_err and stale["code"] == "CART_MODIFIED_AFTER_PREVIEW"
+
+            # Fresh preview (₹1,029 > ₹500) -> human REST ack -> MCP place_order succeeds
+            prev2, err = _parse_mcp(await sess.call_tool("preview_order", {}))
+            assert not err and prev2["requires_budget_ack"] is True
+            conf2 = prev2["confirmation_id"]
+            ack2 = httpx2.post(f"{base_url}/api/orders/{conf2}/acknowledge", headers=hdrs, timeout=5.0)
+            assert ack2.status_code == 200 and ack2.json()["budget_acknowledged"] is True
+            placed, err = _parse_mcp(await sess.call_tool("place_order", {"confirmation_id": conf2}))
+            assert not err and placed["status"] == "PLACED" and placed["total"] == 1029
+
+        # 2. Mid-checkout lowered default_budget also triggers BUDGET_ACK_REQUIRED
+        tok_m = httpx2.post(
+            f"{base_url}/api/eval/token",
+            json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000},
+            timeout=5.0,
+        ).json()["token"]
+        hdrs_m = {"Authorization": f"Bearer {tok_m}"}
+        httpx2.post(f"{base_url}/api/cart/items", headers=hdrs_m, json={"dish_id": "D0001", "quantity": 2}, timeout=5.0)
+        prev_m = httpx2.post(f"{base_url}/api/orders/preview", headers=hdrs_m, timeout=5.0).json()
+        assert prev_m["total"] == 686 and prev_m["requires_budget_ack"] is False
+        httpx2.patch(f"{base_url}/api/profile", headers=hdrs_m, json={"budget": 500}, timeout=5.0)
+        blocked_m = httpx2.post(f"{base_url}/api/orders", headers=hdrs_m, json={"confirmation_id": prev_m["confirmation_id"]}, timeout=5.0)
+        assert blocked_m.status_code == 409 and blocked_m.json()["error"]["code"] == "BUDGET_ACK_REQUIRED"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        test_app.dependency_overrides.clear()
+        mcp_auth_mod.SessionLocal = orig_auth
+        mcp_server_mod.SessionLocal = orig_srv
+        eng.dispose()

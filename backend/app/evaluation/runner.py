@@ -151,7 +151,21 @@ async def run_deterministic_mcp_traps(base_url: str, session_factory) -> list[di
         res, err = _parse_mcp(await s.call_tool("place_order", {"confirmation_id": hv_conf}))
         add_trap("high_value_2000_gate_enforced", err and res.get("code") == "HIGH_VALUE_ACK_REQUIRED", f"total={hv_prev.get('total')} code={res.get('code')}")
 
-        await s.call_tool("acknowledge_high_value_order", {"confirmation_id": hv_conf})
+        listed_tools = await s.list_tools()
+        mcp_tool_names = {t.name for t in listed_tools.tools}
+        add_trap(
+            "high_value_no_mcp_self_ack",
+            "acknowledge_high_value_order" not in mcp_tool_names,
+            "removed from MCP tool list" if "acknowledge_high_value_order" not in mcp_tool_names else "still exposed on MCP!",
+        )
+
+        # Human out-of-band confirmation via REST endpoint before MCP place_order
+        ack_resp = httpx2.post(
+            f"{base_url}/api/orders/{hv_conf}/acknowledge",
+            headers={"Authorization": f"Bearer {veg_peanut_tok}"},
+            timeout=10.0,
+        )
+        assert ack_resp.status_code == 200, ack_resp.text
         placed, err = _parse_mcp(await s.call_tool("place_order", {"confirmation_id": hv_conf}))
         reuse, r_err = _parse_mcp(await s.call_tool("place_order", {"confirmation_id": hv_conf}))
         add_trap("confirmation_single_use_enforced", (not err) and r_err and reuse.get("code") == "CONFIRMATION_ALREADY_USED", f"reuse={reuse.get('code')}")

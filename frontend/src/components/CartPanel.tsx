@@ -92,8 +92,8 @@ export function CartPanel({ token, cart, onCartChange, onOrderPlaced }: CartPane
       const needsHvConfirm = preview.requires_high_value_ack && highValueStep === "warned";
       const needsBudgetConfirm = Boolean(preview.exceeds_profile_budget) && budgetStep === "warned";
       if (needsHvConfirm || needsBudgetConfirm) {
+        await api.acknowledgeHighValue(token, preview.confirmation_id);
         if (needsHvConfirm) {
-          await api.acknowledgeHighValue(token, preview.confirmation_id);
           setHighValueStep("acknowledged");
         }
         if (needsBudgetConfirm) {

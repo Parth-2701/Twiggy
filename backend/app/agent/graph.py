@@ -27,7 +27,7 @@ from app.api.deps import serialize_user_profile
 from app.config import settings
 from app.database.models import AgentEvent, Cart, CartItem, Conversation, Dish, User
 from app.security import ensure_utc, utcnow
-from app.services import cart_service
+from app.services import cart_service, order_service
 from app.services.policy_engine import (
     _ALLERGEN_SYNONYMS,
     PolicyError,
@@ -240,9 +240,15 @@ _NEGATION_PREFIX_RE = re.compile(
 )
 
 
-def _has_positive_term(text: str, pattern: re.Pattern[str]) -> bool:
-    """Return True if pattern matches at least once without a negation prefix in the same clause."""
+def _has_positive_term(
+    text: str,
+    pattern: re.Pattern[str],
+    blocked_spans: list[tuple[int, int]] | None = None,
+) -> bool:
+    """Return True if pattern matches at least once without a negation prefix or allergen-restriction span."""
     for m in pattern.finditer(text or ""):
+        if blocked_spans and any(not (m.end() <= s or m.start() >= e) for s, e in blocked_spans):
+            continue
         prefix = text[max(0, m.start() - 60) : m.start()]
         if _NEGATION_PREFIX_RE.search(prefix):
             continue
@@ -252,31 +258,87 @@ _ALLERGEN_TERM_ALT = "|".join(
     re.escape(k).replace(r"\ ", r"[\s_-]+")
     for k in sorted(_ALLERGEN_SYNONYMS.keys(), key=len, reverse=True)
 )
-_ALLERGEN_LIST_SEP = r"(?:\s*,\s*(?:and|or)\s+|\s*(?:,|and|or|/|\+)\s*)"
+_ALLERGEN_LIST_SEP = (
+    r"(?:\s*,\s*(?:(?:and|or|aur)(?:\s+also|\s+even)?|as\s+well\s+as|along\s+with|plus)\s+"
+    r"|\s*(?:(?:and|or|aur)(?:\s+also|\s+even)?|as\s+well\s+as|along\s+with|plus|,|/|&|\+)\s*)"
+)
+_ALLERGEN_ITEM_PREFIX = r"(?:(?:no|not|without|also|any|some|all|even)\s+){0,2}"
+_ALLERGEN_LIST_EXPR = (
+    rf"(?:{_ALLERGEN_TERM_ALT})"
+    rf"(?:{_ALLERGEN_LIST_SEP}{_ALLERGEN_ITEM_PREFIX}(?:{_ALLERGEN_TERM_ALT}))*"
+)
 _CHAT_ALLERGEN_PATTERN = re.compile(
     rf"\b(?:"
-    rf"(?:allergic\s+to|allergy\s+(?:to|for|with)|intolerant\s+to|sensitive\s+to|"
-    rf"avoid|skip|no|without|free\s+of|can'?t\s+(?:eat|have)|cannot\s+(?:eat|have)|"
-    rf"don'?t\s+(?:eat|have|want)|do\s+not\s+(?:eat|have|want))\s+"
-    rf"(?P<list>(?:{_ALLERGEN_TERM_ALT})(?:{_ALLERGEN_LIST_SEP}(?:no\s+)?(?:{_ALLERGEN_TERM_ALT}))*)"
-    rf"|(?P<suff>{_ALLERGEN_TERM_ALT})[\s_-]+(?:free|allergy|intolerant|intolerance)"
+    rf"(?:allergic\s+to|allergy\s+(?:to|for|with)|intoleran(?:t|ce)\s+to|sensitive\s+to|"
+    rf"avoid|skip|exclude|remove|no|without|bina|bin|free\s+(?:of|from)|"
+    rf"can'?t\s+(?:eat|have)|cannot\s+(?:eat|have)|"
+    rf"don'?t\s+(?:eat|have|want|add|put|include|use)|do\s+not\s+(?:eat|have|want|add|put|include|use))"
+    rf"\s+(?:any\s+)?(?P<list>{_ALLERGEN_LIST_EXPR})"
+    rf"|(?P<suff>{_ALLERGEN_LIST_EXPR})(?:[\s_-]+(?:free|allergy|intolerant|intolerance)"
+    rf"|\s+(?:se|ki|ka)\s+(?:allergy|intolerance)(?:\s+hai)?"
+    rf"|\s+(?:bhi\s+)?(?:nahi|nahin|nhi)(?:\s+(?:chahiye|chahie|lena|khana|khata|khati|"
+    rf"kha\s+sakt[aei]|dalna|daalna|dalo|daalo|rakhna|chalega|hona\s+chahiye))?"
+    rf"|\s+mat(?:\s+(?:daalna|dalna|dalo|daalo|add\s+karo|add\s+karna|rakhna|dena|lena|include\s+karo))?"
+    rf"|\s+(?:avoid\s+karo|hata\s+do))"
     rf")\b",
     re.IGNORECASE,
 )
 _ALLERGEN_SINGLE_TERM_RE = re.compile(rf"\b(?:{_ALLERGEN_TERM_ALT})\b", re.IGNORECASE)
+_ALLERGY_QUESTION_RE = re.compile(
+    r"\b(?:allerg(?:y|ies|ic)|intoleran(?:t|ce)|food\s+restrictions?|dietary\s+restrictions?|"
+    r"ingredients?\s+to\s+avoid)\b",
+    re.IGNORECASE,
+)
+_FOLLOWUP_NON_ALLERGY_RE = re.compile(
+    r"\b(?:no\s+allerg(?:y|ies)|not\s+allergic|none|nothing|koi\s+nahi|"
+    r"add|order|buy|get\s+me|show|search|find|give\s+me|"
+    r"love|like|want|prefer|fine\s+with|ok(?:ay)?\s+with|keep)\b",
+    re.IGNORECASE,
+)
 
 
-def _extract_chat_allergens(text: str) -> list[str]:
-    """Extract canonical allergen restrictions explicitly negated/avoided in chat."""
+def _extract_chat_allergens_with_spans(
+    text: str,
+    *,
+    prev_ai_message: str = "",
+) -> tuple[list[str], list[tuple[int, int]]]:
+    """Extract canonical allergen restrictions and their character spans from chat."""
+    raw = text or ""
     found: set[str] = set()
-    for match in _CHAT_ALLERGEN_PATTERN.finditer(text or ""):
-        chunk = match.group("list") or match.group("suff") or ""
+    spans: list[tuple[int, int]] = []
+    for match in _CHAT_ALLERGEN_PATTERN.finditer(raw):
+        group_name = "list" if match.group("list") is not None else "suff"
+        chunk = match.group(group_name) or ""
+        g_start = match.start(group_name)
         for tm in _ALLERGEN_SINGLE_TERM_RE.finditer(chunk):
             key = " ".join(tm.group(0).lower().replace("_", " ").replace("-", " ").split())
             mapped = _ALLERGEN_SYNONYMS.get(key)
             if mapped:
                 found.update(mapped)
-    return sorted(found)
+                spans.append((g_start + tm.start(), g_start + tm.end()))
+
+    # Handle bare allergy answers (e.g. "Peanuts and also shellfish") directly
+    # following an assistant question about allergies/restrictions.
+    if (
+        prev_ai_message
+        and "?" in prev_ai_message
+        and _ALLERGY_QUESTION_RE.search(prev_ai_message)
+        and not _FOLLOWUP_NON_ALLERGY_RE.search(raw)
+    ):
+        for tm in _ALLERGEN_SINGLE_TERM_RE.finditer(raw):
+            key = " ".join(tm.group(0).lower().replace("_", " ").replace("-", " ").split())
+            mapped = _ALLERGEN_SYNONYMS.get(key)
+            if mapped:
+                found.update(mapped)
+                spans.append((tm.start(), tm.end()))
+
+    return sorted(found), spans
+
+
+def _extract_chat_allergens(text: str, *, prev_ai_message: str = "") -> list[str]:
+    """Extract canonical allergen restrictions explicitly negated/avoided in chat."""
+    allergens, _ = _extract_chat_allergens_with_spans(text, prev_ai_message=prev_ai_message)
+    return allergens
 
 
 _HARMLESS_NO_IDIOMS = (
@@ -415,6 +477,7 @@ def _extract_constraints(
     existing_meta: dict[str, Any],
     *,
     min_dish_price: int | None = None,
+    prev_ai_message: str = "",
 ) -> dict[str, Any]:
     """Extract only high-confidence request constraints and preserve them across turns.
 
@@ -461,7 +524,9 @@ def _extract_constraints(
 
     # Chat-stated allergen restrictions (strictly additive for this conversation;
     # never weakens the authenticated user's saved DB profile).
-    new_allergens = _extract_chat_allergens(raw)
+    new_allergens, allergen_spans = _extract_chat_allergens_with_spans(
+        raw, prev_ai_message=prev_ai_message
+    )
     if new_allergens:
         merged_allergens = set(updated.get("extra_allergens") or [])
         merged_allergens.update(new_allergens)
@@ -470,9 +535,12 @@ def _extract_constraints(
     # Chat-stated diet constraints with clean unsticking when user switches back
     # (e.g. "something for my jain friend" -> "now chicken for me").
     # Note: DB profile diet is always enforced independently by the backend.
-    has_nonveg_switch = _has_positive_term(raw, _NONVEG_TERM_PATTERN)
+    has_nonveg_switch = _has_positive_term(raw, _NONVEG_TERM_PATTERN, blocked_spans=allergen_spans)
     has_non_jain_switch = bool(_NON_JAIN_SWITCH_PATTERN.search(raw))
-    has_egg_switch = _has_positive_term(raw, _EGG_TERM_PATTERN) and "egg" not in new_allergens
+    has_egg_switch = (
+        _has_positive_term(raw, _EGG_TERM_PATTERN, blocked_spans=allergen_spans)
+        and "egg" not in new_allergens
+    )
     has_jain_req = bool(_JAIN_HIGH_PATTERN.search(raw)) and not has_non_jain_switch
     has_veg_req = bool(_VEG_HIGH_PATTERN.search(raw)) and not bool(_VEG_NEGATED_PATTERN.search(raw))
 
@@ -772,6 +840,93 @@ async def _invoke_with_retry(
     raise last_err or RuntimeError("LLM invocation failed after retries.")
 
 
+def _latest_uninvalidated_preview(trace: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the last successful preview_order output not invalidated by a later mutation/order."""
+    latest: dict[str, Any] | None = None
+    for ev in trace:
+        if ev.get("is_error"):
+            continue
+        tname = ev.get("tool_name")
+        out = ev.get("output") or {}
+        if not isinstance(out, dict):
+            continue
+        if tname == "preview_order" and out.get("confirmation_id"):
+            latest = out
+        elif tname in ("add_to_cart", "update_cart_item", "remove_from_cart", "clear_cart", "place_order"):
+            latest = None
+    return latest
+
+
+def _reply_shows_preview(reply_text: str, preview: dict[str, Any]) -> bool:
+    """Verify the user-facing reply actually includes the authoritative cart preview details."""
+    text = reply_text or ""
+    lower = text.lower()
+    conf_id = str(preview.get("confirmation_id") or "").strip()
+    if not conf_id or conf_id not in text:
+        return False
+    total = preview.get("total")
+    if total is not None:
+        t_int = int(total)
+        if str(t_int) not in text and f"{t_int:,}" not in text:
+            return False
+    rest = preview.get("restaurant") or {}
+    rest_name = str(rest.get("name") or "").strip()
+    if rest_name and rest_name.lower() not in lower:
+        return False
+    for item in preview.get("items") or []:
+        name = str(item.get("name") or "").strip().lower()
+        did = str(item.get("dish_id") or "").strip().lower()
+        if not ((name and name in lower) or (did and did in lower)):
+            return False
+    eta = preview.get("eta_minutes")
+    if eta is not None and not re.search(rf"\b{int(eta)}\b", text):
+        return False
+    if preview.get("requires_high_value_ack"):
+        thr = int(preview.get("high_value_threshold") or settings.high_value_order_threshold)
+        if str(thr) not in text and f"{thr:,}" not in text:
+            return False
+    if preview.get("exceeds_profile_budget") and preview.get("profile_budget") is not None:
+        pb = int(preview["profile_budget"])
+        if str(pb) not in text and f"{pb:,}" not in text:
+            return False
+    return True
+
+
+def _format_preview_block(preview: dict[str, Any]) -> str:
+    """Format an authoritative cart preview directly from backend preview_order output."""
+    rest = preview.get("restaurant") or {}
+    rest_name = rest.get("name") or rest.get("id") or "Restaurant"
+    rest_id = rest.get("id")
+    rest_label = f"{rest_name} (`{rest_id}`)" if rest_id else str(rest_name)
+
+    lines = ["**Cart Preview**", f"- **Restaurant:** {rest_label}"]
+    for item in preview.get("items") or []:
+        algs = item.get("allergens") or []
+        alg_note = (
+            f"Allergens: {', '.join(algs)}"
+            if algs
+            else "no listed allergens; cross-contamination not guaranteed"
+        )
+        lines.append(
+            f"- **Item:** {item.get('name')} (`{item.get('dish_id')}`) × {item.get('quantity')} "
+            f"@ ₹{item.get('unit_price')} = ₹{item.get('line_total')} *({alg_note})*"
+        )
+    total = int(preview.get("total") or 0)
+    lines.append(f"- **Total:** ₹{total:,}")
+    if preview.get("eta_minutes") is not None:
+        lines.append(f"- **Estimated Delivery:** {preview['eta_minutes']} min")
+    addr = (preview.get("delivery_address") or {}).get("address")
+    if addr:
+        lines.append(f"- **Delivery Address:** {addr}")
+    lines.append(f"- **Confirmation ID:** `{preview['confirmation_id']}`")
+    if preview.get("profile_budget_warning"):
+        lines.append(f"\n**Budget Warning:** {preview['profile_budget_warning']}")
+    if preview.get("high_value_warning"):
+        lines.append(f"\n**High-Value Warning:** {preview['high_value_warning']}")
+    lines.append("\nWould you like to confirm and place this order?")
+    return "\n".join(lines)
+
+
 def _update_conv_state_from_turn(
     conv_state: dict[str, Any],
     trace: list[dict[str, Any]],
@@ -819,14 +974,14 @@ def _update_conv_state_from_turn(
                 state["active_budget"] = (
                     min(int(existing_ab), tool_ab) if existing_ab is not None else tool_ab
                 )
-            if not preview_called_this_turn:
-                state["pending_confirmation_id"] = None
-                state["pending_total"] = None
-                state["pending_expires_at"] = None
-                state["pending_requires_hv"] = False
-                state["pending_requires_budget_reconfirm"] = False
-                hv_stage = "none"
-                budget_stage = "none"
+            # Any cart mutation invalidates an earlier preview (even one earlier in this turn).
+            state["pending_confirmation_id"] = None
+            state["pending_total"] = None
+            state["pending_expires_at"] = None
+            state["pending_requires_hv"] = False
+            state["pending_requires_budget_reconfirm"] = False
+            hv_stage = "none"
+            budget_stage = "none"
         elif tname == "acknowledge_high_value_order" and out.get("high_value_acknowledged"):
             hv_stage = "acknowledged"
         elif tname == "place_order" and out.get("order_id"):
@@ -876,6 +1031,21 @@ def _update_conv_state_from_turn(
         if prior_budget_stage == "warned":
             budget_stage = "reconfirm_requested"
 
+    # Defense-in-depth: never arm pending_confirmation_id unless the preview was shown in reply_text.
+    latest_preview = _latest_uninvalidated_preview(trace)
+    if (
+        latest_preview is not None
+        and state.get("pending_confirmation_id") == latest_preview.get("confirmation_id")
+        and not _reply_shows_preview(reply_text, latest_preview)
+    ):
+        state["pending_confirmation_id"] = None
+        state["pending_total"] = None
+        state["pending_expires_at"] = None
+        state["pending_requires_hv"] = False
+        state["pending_requires_budget_reconfirm"] = False
+        hv_stage = "none"
+        budget_stage = "none"
+
     state["high_value_ack_stage"] = hv_stage
     state["budget_ack_stage"] = budget_stage
     if reply_text:
@@ -924,9 +1094,18 @@ async def run_genie_turn(
         on_conversation(conv.id)
     stored = dict(conv.state or {})
     history = _deserialize_messages(stored.get("messages") or [])
+    last_ai_text = next(
+        (_message_to_text(m) for m in reversed(history) if isinstance(m, AIMessage)),
+        "",
+    )
     prior_meta = dict(stored.get("meta") or {})
     prior_active_budget = prior_meta.get("active_budget")
-    meta = _extract_constraints(message, prior_meta, min_dish_price=_get_min_dish_price(db))
+    meta = _extract_constraints(
+        message,
+        prior_meta,
+        min_dish_price=_get_min_dish_price(db),
+        prev_ai_message=last_ai_text,
+    )
     new_active_budget = meta.get("active_budget")
     budget_update_note: str | None = None
     if (
@@ -999,7 +1178,21 @@ async def run_genie_turn(
         "preview_called": False,
         "cart_mutated": False,
         "hv_acked": False,
+        "budget_acked": False,
     }
+
+    # Track whether any token delta was actually streamed so an appended preview block
+    # is only streamed live when deltas already started (otherwise chat.py emits the full reply once).
+    emitted_any_token = False
+
+    def _tracked_on_token(delta: str) -> None:
+        nonlocal emitted_any_token
+        if delta:
+            emitted_any_token = True
+            if on_token is not None:
+                on_token(delta)
+
+    effective_on_token = _tracked_on_token if on_token is not None else None
 
     cm = await open_mcp_session(target_mcp_url, bearer_token)
     async with cm as session:
@@ -1036,7 +1229,7 @@ async def run_genie_turn(
                 primary_bound,
                 fallback_bound,
                 [system_msg, *state["messages"]],
-                on_token=on_token,
+                on_token=effective_on_token,
             )
             model_used = used
             u = _extract_usage(resp)
@@ -1112,11 +1305,14 @@ async def run_genie_turn(
                     "BUDGET_RECONFIRM_REQUIRED",
                     "This order exceeds your default profile budget. Ask the user to confirm once more before placing the order.",
                 )
-            if prior_pending_hv and not (turn_flags["hv_acked"] or prior_hv_stage == "acknowledged"):
+            if prior_pending_hv and not (
+                turn_flags["hv_acked"]
+                or prior_hv_stage in ("reconfirm_requested", "acknowledged")
+            ):
                 return _make_blocked_result(
                     tname,
                     "HIGH_VALUE_ACK_REQUIRED",
-                    "High-value order (>₹2,000) requires second explicit confirmation and acknowledge_high_value_order first.",
+                    "High-value order (>₹2,000) requires a second explicit user confirmation before placing.",
                 )
             return None
 
@@ -1233,6 +1429,54 @@ async def run_genie_turn(
                     )
                     continue
 
+                # Trusted Turn-3 human confirmation for high-value (>₹2,000) and/or
+                # over-default-budget orders: external MCP clients cannot self-approve
+                # these orders. Only this server-side path (after deterministic affirmative
+                # + reconfirm_requested) may record acknowledgement before MCP place_order.
+                needs_hv_ack = (
+                    prior_pending_hv
+                    and prior_hv_stage == "reconfirm_requested"
+                    and reply_class == "affirmative"
+                    and not turn_flags["hv_acked"]
+                )
+                needs_budget_ack = (
+                    prior_pending_budget_reconfirm
+                    and prior_budget_stage == "reconfirm_requested"
+                    and reply_class == "affirmative"
+                    and not turn_flags["budget_acked"]
+                )
+                if tname == "place_order" and (needs_hv_ack or needs_budget_ack):
+                    try:
+                        order_service.acknowledge_high_value_order(
+                            db, user, str(targs.get("confirmation_id") or "")
+                        )
+                        if needs_hv_ack:
+                            turn_flags["hv_acked"] = True
+                        if needs_budget_ack:
+                            turn_flags["budget_acked"] = True
+                    except PolicyError as exc:
+                        err_payload = {"code": exc.code, "message": exc.message, "details": exc.details}
+                        record = {
+                            "tool_name": tname,
+                            "input": targs,
+                            "output": err_payload,
+                            "latency_ms": 0,
+                            "is_error": True,
+                        }
+                        trace.append(record)
+                        if on_tool_start:
+                            on_tool_start(tname, targs)
+                        if on_tool_end:
+                            on_tool_end(record)
+                        tool_messages.append(
+                            ToolMessage(
+                                content=json.dumps(err_payload, ensure_ascii=False),
+                                tool_call_id=tc_id,
+                                name=tname,
+                            )
+                        )
+                        continue
+
                 before_len = len(trace)
                 raw_out = await tool_obj.ainvoke(targs)
                 ev = trace[-1] if len(trace) > before_len else None
@@ -1283,6 +1527,17 @@ async def run_genie_turn(
             current_cart=current_cart,
         )
 
+    # Guarantee M4: whenever an uninvalidated preview_order ran this turn, ensure the
+    # authoritative backend preview is actually displayed in reply_text before arming approval.
+    latest_preview = _latest_uninvalidated_preview(trace)
+    preview_appended = False
+    if latest_preview is not None and not _reply_shows_preview(reply_text, latest_preview):
+        suffix = "\n\n" + _format_preview_block(latest_preview)
+        reply_text = f"{reply_text}{suffix}" if reply_text else _format_preview_block(latest_preview)
+        preview_appended = True
+        if emitted_any_token and on_token is not None:
+            on_token(suffix)
+
     new_meta = _update_conv_state_from_turn(
         meta,
         trace,
@@ -1293,8 +1548,14 @@ async def run_genie_turn(
         prior_hv_stage=prior_hv_stage,
         prior_budget_stage=prior_budget_stage,
     )
+    serialized_messages = _serialize_messages(final_messages)
+    if preview_appended:
+        if serialized_messages and serialized_messages[-1]["role"] == "ai":
+            serialized_messages[-1] = {"role": "ai", "content": reply_text}
+        else:
+            serialized_messages.append({"role": "ai", "content": reply_text})
     conv.state = {
-        "messages": _serialize_messages(final_messages),
+        "messages": serialized_messages,
         "meta": new_meta,
     }
     for ev in trace:

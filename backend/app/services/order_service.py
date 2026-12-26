@@ -154,6 +154,8 @@ def preview_order(db: Session, user: User) -> dict[str, Any]:
         total=total,
         requires_high_value_ack=requires_high_value_ack,
         high_value_acknowledged_at=None,
+        requires_budget_ack=exceeds_profile_budget,
+        budget_acknowledged_at=None,
         expires_at=expires_at,
         used_at=None,
         created_at=now,
@@ -187,6 +189,7 @@ def preview_order(db: Session, user: User) -> dict[str, Any]:
         "total": total,
         "profile_budget": user.default_budget,
         "exceeds_profile_budget": exceeds_profile_budget,
+        "requires_budget_ack": exceeds_profile_budget,
         "profile_budget_warning": (
             f"This order total (₹{total}) exceeds your default profile budget of ₹{user.default_budget}."
             if exceeds_profile_budget
@@ -258,16 +261,26 @@ def acknowledge_high_value_order(
             http_status=409,
         )
 
-    if conf.high_value_acknowledged_at is None:
-        conf.high_value_acknowledged_at = now
+    changed = False
+    if conf.requires_high_value_ack or not conf.requires_budget_ack:
+        if conf.high_value_acknowledged_at is None:
+            conf.high_value_acknowledged_at = now
+            changed = True
+    if conf.requires_budget_ack and conf.budget_acknowledged_at is None:
+        conf.budget_acknowledged_at = now
+        changed = True
+    if changed:
         db.commit()
 
+    ack_ts = conf.high_value_acknowledged_at or conf.budget_acknowledged_at or now
     return {
         "confirmation_id": conf.confirmation_id,
         "total": conf.total,
         "requires_high_value_ack": conf.requires_high_value_ack,
-        "high_value_acknowledged": True,
-        "acknowledged_at": ensure_utc(conf.high_value_acknowledged_at).isoformat(),
+        "high_value_acknowledged": bool(conf.high_value_acknowledged_at is not None),
+        "requires_budget_ack": bool(conf.requires_budget_ack),
+        "budget_acknowledged": bool(conf.budget_acknowledged_at is not None),
+        "acknowledged_at": ensure_utc(ack_ts).isoformat(),
     }
 
 
@@ -326,19 +339,38 @@ def place_order(db: Session, user: User, confirmation_id: str) -> dict[str, Any]
             http_status=409,
         )
 
-    # Invariant 8: explicit acknowledgement required above high-value threshold
+    # Invariant 8a: explicit acknowledgement required above high-value threshold
     if conf.requires_high_value_ack and conf.high_value_acknowledged_at is None:
         raise PolicyError(
             code="HIGH_VALUE_ACK_REQUIRED",
             message=(
                 f"Order total (₹{live_total}) exceeds ₹{settings.high_value_order_threshold}. "
-                "Call acknowledge_high_value_order with this confirmation_id before placing the order."
+                "Explicit human confirmation is required via the Twiggy app or "
+                "POST /api/orders/{confirmation_id}/acknowledge before placing the order."
             ),
             http_status=409,
             details={
                 "confirmation_id": conf.confirmation_id,
                 "total": live_total,
                 "threshold": settings.high_value_order_threshold,
+            },
+        )
+
+    # Invariant 8b: explicit acknowledgement required above default profile budget
+    exceeds_profile_now = bool(user.default_budget is not None and live_total > user.default_budget)
+    if (conf.requires_budget_ack or exceeds_profile_now) and conf.budget_acknowledged_at is None:
+        raise PolicyError(
+            code="BUDGET_ACK_REQUIRED",
+            message=(
+                f"Order total (₹{live_total}) exceeds your default profile budget of ₹{user.default_budget}. "
+                "Explicit human confirmation is required via the Twiggy app or "
+                "POST /api/orders/{confirmation_id}/acknowledge before placing the order."
+            ),
+            http_status=409,
+            details={
+                "confirmation_id": conf.confirmation_id,
+                "total": live_total,
+                "profile_budget": user.default_budget,
             },
         )
 

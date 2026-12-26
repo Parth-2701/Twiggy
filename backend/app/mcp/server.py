@@ -91,6 +91,7 @@ class PreviewOrderOutput(BaseModel):
     total: int
     profile_budget: int | None = None
     exceeds_profile_budget: bool = False
+    requires_budget_ack: bool = False
     profile_budget_warning: str | None = None
     active_budget: int | None = None
     eta_minutes: int
@@ -299,21 +300,6 @@ def _register_tools(server: MCPServer) -> None:
                 _raise_tool_error(exc)
 
     @server.tool()
-    def acknowledge_high_value_order(
-        confirmation_id: str = Field(description="Confirmation ID from preview_order for an order above ₹2,000"),
-    ) -> HighValueAckOutput:
-        """Record explicit user re-confirmation for a high-value order (> ₹2,000) before calling place_order."""
-        with SessionLocal() as db:
-            user = get_authenticated_user(db)
-            try:
-                result = order_service.acknowledge_high_value_order(
-                    db, user, confirmation_id=confirmation_id
-                )
-                return HighValueAckOutput(**result)
-            except PolicyError as exc:
-                _raise_tool_error(exc)
-
-    @server.tool()
     def place_order(
         confirmation_id: str = Field(description="Valid, unexpired, unused confirmation_id from preview_order"),
     ) -> OrderOutput:
@@ -384,7 +370,9 @@ def build_mcp_server() -> MCPServer:
             "Authenticated food-commerce tools for Twiggy. User identity, city, diet, "
             "allergens, and delivery address are enforced server-side from the Bearer token. "
             "Always preview orders and obtain explicit user approval before calling place_order. "
-            "Orders above the high-value threshold require acknowledge_high_value_order first."
+            "Orders above the high-value threshold or the user's default profile budget "
+            "require explicit out-of-band human confirmation via the Twiggy app or REST "
+            "endpoint POST /api/orders/{confirmation_id}/acknowledge before place_order will succeed."
         ),
     )
     _register_tools(server)

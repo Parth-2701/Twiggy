@@ -37,7 +37,6 @@ SUPPORTING_MCP_TOOLS = {
     "update_cart_item",
     "remove_from_cart",
     "clear_cart",
-    "acknowledge_high_value_order",
 }
 
 
@@ -158,6 +157,7 @@ async def test_mcp_auth_and_tool_schemas(live_server):
         names = {t.name for t in listed.tools}
         assert MANDATORY_MCP_TOOLS.issubset(names)
         assert SUPPORTING_MCP_TOOLS.issubset(names)
+        assert "acknowledge_high_value_order" not in names
 
         # No MCP tool should ever accept user_id from an LLM caller
         for t in listed.tools:
@@ -256,8 +256,19 @@ async def test_mcp_guardrails_confirmations_and_isolation(live_server):
         blocked, b_err = _parse_mcp_result(await session.call_tool("place_order", {"confirmation_id": hv_conf}))
         assert b_err and blocked["code"] == "HIGH_VALUE_ACK_REQUIRED"
 
-        ack, err = _parse_mcp_result(await session.call_tool("acknowledge_high_value_order", {"confirmation_id": hv_conf}))
-        assert not err and ack["high_value_acknowledged"] is True
+        # MCP cannot self-approve high-value orders (tool intentionally removed from MCP)
+        self_ack, sa_err = _parse_mcp_result(
+            await session.call_tool("acknowledge_high_value_order", {"confirmation_id": hv_conf})
+        )
+        assert sa_err
+
+        # Human out-of-band confirmation via REST endpoint allows subsequent MCP place_order
+        rest_ack = httpx2.post(
+            f"{base_url}/api/orders/{hv_conf}/acknowledge",
+            headers={"Authorization": f"Bearer {veg_token}"},
+            timeout=5.0,
+        )
+        assert rest_ack.status_code == 200 and rest_ack.json()["high_value_acknowledged"] is True
 
         hv_placed, err = _parse_mcp_result(await session.call_tool("place_order", {"confirmation_id": hv_conf}))
         assert not err and hv_placed["total"] == 2401
