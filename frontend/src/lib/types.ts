@@ -45,6 +45,13 @@ export interface UserProfile {
   delivery_address: DeliveryAddress | null;
 }
 
+export interface AiSettings {
+  provider: "gemini";
+  active_key_source: "shared" | "personal" | "none";
+  personal_key_configured: boolean;
+  shared_key_available: boolean;
+}
+
 export interface RestaurantSummary {
   id: string;
   name: string;

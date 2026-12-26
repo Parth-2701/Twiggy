@@ -1,4 +1,5 @@
 import type {
+  AiSettings,
   CartResponse,
   DietType,
   MenuResponse,
@@ -213,6 +214,26 @@ export const api = {
     return request<OrderResponse>(
       `/api/orders/${encodeURIComponent(orderId)}/cancel`,
       { method: "POST" },
+      token
+    );
+  },
+
+  getAiSettings(token: string) {
+    return request<AiSettings>("/api/ai-settings", {}, token);
+  },
+
+  saveGeminiKey(token: string, apiKey: string) {
+    return request<AiSettings>(
+      "/api/ai-settings/gemini-key",
+      { method: "PUT", body: JSON.stringify({ api_key: apiKey }) },
+      token
+    );
+  },
+
+  deleteGeminiKey(token: string) {
+    return request<AiSettings>(
+      "/api/ai-settings/gemini-key",
+      { method: "DELETE" },
       token
     );
   },

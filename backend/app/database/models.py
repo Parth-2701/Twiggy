@@ -52,6 +52,8 @@ class User(Base):
     allergens: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     city: Mapped[str] = mapped_column(String(80), index=True, nullable=False)
     default_budget: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Optional Fernet-encrypted personal Gemini API key (BYOK); NEVER exposed in API/JWT/logs
+    encrypted_gemini_api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_eval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(

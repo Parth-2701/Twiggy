@@ -100,11 +100,23 @@ Copy `.env.example` to `backend/.env` and configure:
 GEMINI_API_KEY=your_google_ai_studio_free_tier_key
 GEMINI_MODEL=gemini-3.5-flash-lite
 GEMINI_FALLBACK_MODEL=gemini-3.1-flash-lite
+# Optional Fernet key enabling per-user encrypted BYOK Gemini keys in Profile -> AI Provider Settings
+# Generate with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+USER_API_KEY_ENCRYPTION_KEY=
 CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
 # Optional pricing for eval cost estimation (leave blank if unknown)
 EVAL_INPUT_COST_PER_1M=
 EVAL_OUTPUT_COST_PER_1M=
 ```
+
+> **Security:** `GEMINI_API_KEY` and `USER_API_KEY_ENCRYPTION_KEY` are strictly **backend secrets** — never expose them with a `NEXT_PUBLIC_` prefix.
+
+### Hybrid Shared + Optional User BYOK Gemini Key
+- By default, all users (including `/api/eval/token` evaluation users) use the backend's shared `GEMINI_API_KEY` without configuring anything.
+- Optionally, users can save their own Google AI Studio Gemini key under **Profile → AI Provider Settings** (`GET/PUT/DELETE /api/ai-settings*`). Keys are validated once with the primary Gemini model (consumes a small API request), encrypted with **Fernet** (`cryptography`), stored in `users.encrypted_gemini_api_key`, and never returned, logged, placed in JWTs, or sent to `/mcp`.
+- Both the primary and fallback Gemini models use the same resolved effective key per request (personal → shared → `503 MISSING_API_KEY`). If a saved personal key cannot be decrypted, chat fails closed with `409 PERSONAL_KEY_DECRYPT_ERROR` rather than silently consuming the shared key.
+- Removing a personal key automatically switches Genie back to the shared backend key.
+- External MCP clients never need a Gemini API key — `/mcp` stays authenticated solely by the user's Bearer JWT.
 
 *(Optional PostgreSQL: `docker compose up -d postgres` and set `DATABASE_URL=postgresql://twiggy:twiggy@localhost:5432/twiggy`. Default is SQLite `backend/twiggy.db`.)*
 
@@ -116,7 +128,7 @@ uv run alembic upgrade head
 uv run python -m data.seed
 uv run uvicorn app.main:app --reload --port 8000
 ```
-- Note: Upgrading an existing local `backend/twiggy.db` applies migrations `a1b2c3d4e5f6` (nullable `carts.active_budget`), `b2c3d4e5f6a7` (unique `order_status_events(order_id, new_status)` with deduplication), and `c3d4e5f6a7b8` (`order_confirmations.requires_budget_ack` / `budget_acknowledged_at`).
+- Note: Upgrading an existing local `backend/twiggy.db` applies migrations `a1b2c3d4e5f6` (nullable `carts.active_budget`), `b2c3d4e5f6a7` (unique `order_status_events(order_id, new_status)` with deduplication), `c3d4e5f6a7b8` (`order_confirmations.requires_budget_ack` / `budget_acknowledged_at`), and `d4e5f6a7b8c9` (nullable `users.encrypted_gemini_api_key`).
 
 ### 3. Frontend (`http://localhost:3000`)
 ```bat
@@ -128,7 +140,7 @@ npm run dev
 ### 4. Tests & Reproducible Evaluation
 ```bat
 cd backend
-uv run pytest -v                                        # 49 automated tests (DB, API, M5, M4 gate, M6 scorer + ETA/pricing, G1, G2, G3, concurrency)
+uv run pytest -v                                        # 52 automated tests (DB, API, BYOK, M5, M4 gate, M6 scorer + ETA/pricing, G1, G2, G3, concurrency)
 uv run python -m app.evaluation.runner --delay 6.0      # Full 40-intent live Gemini eval + 14 MCP traps (timestamped output; optional --input-cost-per-1m / --output-cost-per-1m)
 ```
 

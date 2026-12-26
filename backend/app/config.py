@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_fallback_model: str = "gemini-3.1-flash-lite"
+    # Fernet key encrypting optional per-user BYOK Gemini keys (generate via Fernet.generate_key())
+    user_api_key_encryption_key: str = ""
 
     # MCP transport & CORS
     mcp_base_url: str = "http://localhost:8000/mcp"

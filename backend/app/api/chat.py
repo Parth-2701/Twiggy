@@ -28,6 +28,8 @@ from app.api.deps import bearer_scheme, get_current_user
 from app.config import settings
 from app.database.connection import get_db
 from app.database.models import AgentEvent, Conversation, User
+from app.services.ai_key_service import resolve_effective_gemini_key
+from app.services.policy_engine import PolicyError
 
 router = APIRouter(prefix="/api", tags=["chat"])
 
@@ -42,10 +44,13 @@ def _sse_event(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _flatten_error_message(exc: BaseException) -> str:
+def _flatten_error_message(exc: BaseException, *, secret: str | None = None) -> str:
     if isinstance(exc, BaseExceptionGroup) and exc.exceptions:
-        return _flatten_error_message(exc.exceptions[0])
-    return str(exc)
+        return _flatten_error_message(exc.exceptions[0], secret=secret)
+    msg = str(exc)
+    if secret and secret in msg:
+        msg = msg.replace(secret, "[REDACTED]")
+    return msg
 
 
 def _derive_mcp_url(request: Request) -> str:
@@ -62,11 +67,8 @@ async def chat_with_genie(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if not settings.gemini_api_key:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="GEMINI_API_KEY is not configured. Add a free-tier Google AI Studio key to .env.",
-        )
+    # Resolve personal BYOK key -> shared GEMINI_API_KEY -> fail safely (never mixes keys)
+    effective_key, _key_source = resolve_effective_gemini_key(user)
 
     bearer_token = credentials.credentials if credentials else ""
     mcp_url = _derive_mcp_url(request)
@@ -80,6 +82,7 @@ async def chat_with_genie(
                 bearer_token=bearer_token,
                 conversation_id=payload.conversation_id,
                 mcp_url=mcp_url,
+                gemini_api_key=effective_key,
             )
         except PermissionError as exc:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
@@ -118,6 +121,7 @@ async def chat_with_genie(
                     bearer_token=bearer_token,
                     conversation_id=payload.conversation_id,
                     mcp_url=mcp_url,
+                    gemini_api_key=effective_key,
                     on_conversation=on_conversation,
                     on_token=on_token,
                     on_tool_start=on_tool_start,
@@ -146,10 +150,12 @@ async def chat_with_genie(
                 )
             except asyncio.CancelledError:
                 raise
+            except PolicyError as exc:
+                queue.put_nowait(("error", {"code": exc.code, "message": _flatten_error_message(exc, secret=effective_key)}))
             except PermissionError as exc:
-                queue.put_nowait(("error", {"code": "FORBIDDEN", "message": str(exc)}))
+                queue.put_nowait(("error", {"code": "FORBIDDEN", "message": _flatten_error_message(exc, secret=effective_key)}))
             except Exception as exc:
-                queue.put_nowait(("error", {"code": "AGENT_ERROR", "message": _flatten_error_message(exc)}))
+                queue.put_nowait(("error", {"code": "AGENT_ERROR", "message": _flatten_error_message(exc, secret=effective_key)}))
             finally:
                 queue.put_nowait(None)
 

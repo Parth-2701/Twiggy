@@ -187,14 +187,21 @@ def test_unique_status_events_concurrency_and_migration_dedup(tmp_path: Path, mo
     eng_mig = build_engine(mig_url)
     SF = sessionmaker(bind=eng_mig, autoflush=False, expire_on_commit=False)
     with SF() as db:
+        from sqlalchemy import text
         from data.seed import seed_database
         seed_database(db)
-        u = User(email="mig@test.local", name="Mig", password_hash="x", diet="veg", allergens=[], city="Bengaluru", is_eval=True)
-        db.add(u)
-        db.flush()
+        now_iso = utcnow().isoformat()
+        uid = "00000000-0000-0000-0000-000000000001"
+        db.execute(
+            text(
+                "INSERT INTO users (id, email, name, password_hash, diet, allergens, city, default_budget, is_eval, created_at, updated_at) "
+                "VALUES (:id, :email, :name, :ph, :diet, :alg, :city, NULL, 1, :ts, :ts)"
+            ),
+            {"id": uid, "email": "mig@test.local", "name": "Mig", "ph": "x", "diet": "veg", "alg": "[]", "city": "Bengaluru", "ts": now_iso},
+        )
         t0 = utcnow() - timedelta(seconds=60)
         o = Order(
-            user_id=u.id, restaurant_id="R001", status="ACCEPTED", total=343, eta_minutes=40,
+            user_id=uid, restaurant_id="R001", status="ACCEPTED", total=343, eta_minutes=40,
             address_snapshot={"address": "BLR", "city": "Bengaluru", "latitude": 12.97, "longitude": 77.59},
             placed_at=t0, updated_at=t0,
         )

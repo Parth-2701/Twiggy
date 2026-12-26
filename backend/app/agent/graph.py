@@ -27,7 +27,7 @@ from app.api.deps import serialize_user_profile
 from app.config import settings
 from app.database.models import AgentEvent, Cart, CartItem, Conversation, Dish, Restaurant, User
 from app.security import ensure_utc, utcnow
-from app.services import cart_service, order_service
+from app.services import ai_key_service, cart_service, order_service
 from app.services.catalog_service import get_user_delivery_location
 from app.services.eta_service import calculate_eta
 from app.services.policy_engine import (
@@ -752,10 +752,17 @@ def _is_model_unavailable_error(exc: Exception) -> bool:
     return "404" in text or "not_found" in text or "no longer available" in text
 
 
-def build_default_llm(model_name: str | None = None) -> ChatGoogleGenerativeAI:
+def build_default_llm(
+    model_name: str | None = None,
+    *,
+    api_key: str,
+) -> ChatGoogleGenerativeAI:
+    cleaned = (api_key or "").strip()
+    if not cleaned:
+        raise ValueError("A non-empty Gemini API key is required.")
     return ChatGoogleGenerativeAI(
         model=model_name or settings.gemini_model,
-        google_api_key=settings.gemini_api_key,
+        google_api_key=cleaned,
     )
 
 
@@ -1080,16 +1087,28 @@ async def run_genie_turn(
     conversation_id: str | None = None,
     mcp_url: str | None = None,
     llm: Any | None = None,
+    gemini_api_key: str | None = None,
     on_conversation: Callable[[str], None] | None = None,
     on_token: Callable[[str], None] | None = None,
     on_tool_start: Callable[[str, dict[str, Any]], None] | None = None,
     on_tool_end: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run one multi-step Genie turn exclusively via the authenticated remote /mcp server."""
-    if llm is None and not settings.gemini_api_key:
-        raise RuntimeError(
-            "GEMINI_API_KEY is not configured. Add a free-tier Google AI Studio key to .env."
-        )
+    effective_key: str | None = None
+    if llm is None:
+        if gemini_api_key is not None:
+            effective_key = gemini_api_key.strip()
+            if not effective_key:
+                raise PolicyError(
+                    code="MISSING_API_KEY",
+                    message=(
+                        "No Gemini API key is configured. Add your personal key in Profile → "
+                        "AI Provider Settings, or ask the administrator to configure GEMINI_API_KEY."
+                    ),
+                    http_status=503,
+                )
+        else:
+            effective_key, _ = ai_key_service.resolve_effective_gemini_key(user)
 
     conv = get_or_create_conversation(db, user, conversation_id)
     if on_conversation is not None:
@@ -1214,7 +1233,11 @@ async def run_genie_turn(
         )
         tools_by_name = {t.name: t for t in tools}
 
-        primary_llm = llm if llm is not None else build_default_llm(settings.gemini_model)
+        if llm is not None:
+            primary_llm = llm
+        else:
+            assert effective_key is not None
+            primary_llm = build_default_llm(settings.gemini_model, api_key=effective_key)
         primary_bound = primary_llm.bind_tools(tools)
 
         fallback_bound = None
@@ -1223,7 +1246,11 @@ async def run_genie_turn(
             and settings.gemini_fallback_model
             and settings.gemini_fallback_model != settings.gemini_model
         ):
-            fallback_bound = build_default_llm(settings.gemini_fallback_model).bind_tools(tools)
+            assert effective_key is not None
+            fallback_bound = build_default_llm(
+                settings.gemini_fallback_model,
+                api_key=effective_key,
+            ).bind_tools(tools)
 
         async def agent_node(state: GenieState) -> dict[str, Any]:
             nonlocal model_used

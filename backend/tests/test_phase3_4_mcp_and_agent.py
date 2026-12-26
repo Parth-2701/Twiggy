@@ -313,7 +313,8 @@ async def test_genie_agent_multi_turn_via_live_mcp_and_chat_guard(live_server, m
         timeout=5.0,
     )
     assert chat_no_key.status_code == 503
-    assert "GEMINI_API_KEY" in chat_no_key.json()["detail"]
+    assert chat_no_key.json()["error"]["code"] == "MISSING_API_KEY"
+    assert "GEMINI_API_KEY" in chat_no_key.json()["error"]["message"]
 
     from app.security import decode_access_token
     user_a_id = decode_access_token(token_a)["sub"]

@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
-from app.api import auth, cart, chat, evaluation, orders, profile, restaurants
+from app.api import ai_settings, auth, cart, chat, evaluation, orders, profile, restaurants
 from app.config import settings
 from app.database.connection import engine
 from app.mcp.server import build_mcp_server, create_mcp_asgi_app
@@ -64,6 +64,7 @@ def create_app() -> FastAPI:
 
     application.include_router(auth.router)
     application.include_router(profile.router)
+    application.include_router(ai_settings.router)
     application.include_router(evaluation.router)
     application.include_router(restaurants.router)
     application.include_router(cart.router)

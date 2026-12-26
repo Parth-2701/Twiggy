@@ -37,7 +37,7 @@ Twiggy Genie is a safety-first, MCP-native food-commerce platform built around t
 - `MCPBearerAuthMiddleware` validates `Authorization: Bearer <token>` against the live `users` table (`401` + `WWW-Authenticate: Bearer` on missing/invalid/expired JWT) and binds `user_id` into a `contextvars.ContextVar`.
 - `CORS_ORIGINS` env var configures allowed frontend origins (defaulting to `http://localhost:3000,http://127.0.0.1:3000`).
 - `ALLOWED_HOSTS` configures DNS-rebinding host validation (`validate_origin=False` for non-browser Bearer clients).
-- Exposes **13 typed tools** (8 mandatory + 5 supporting including `get_past_preferences`); zero tools accept `user_id` or `delivery_address`.
+- Exposes **12 typed tools** (8 mandatory + 4 supporting including `get_past_preferences`); zero tools accept `user_id` or `delivery_address`. High-value (`> ₹2,000`) and over-default-budget acknowledgement is intentionally REST-only (`POST /api/orders/{confirmation_id}/acknowledge`) so external MCP clients cannot self-approve orders.
 
 ### 2. Authoritative Policy Engine (`backend/app/services/policy_engine.py`)
 Enforced across menu filtering, `add_to_cart`, `update_cart_item`, `preview_order`, `acknowledge_high_value_order`, and atomic `place_order`:
@@ -106,3 +106,10 @@ total          = sum(dish.price * quantity)               (delivery_fee = 0)
 - **Frontend:** Vercel free tier (`frontend/`, set `NEXT_PUBLIC_API_URL`, add exact Vercel origin to backend `CORS_ORIGINS`).
 - **MCP Client Config:** Ready-to-import [`mcp.json`](mcp.json) template (placeholder token only).
 - **LLM:** Google AI Studio free tier (`GEMINI_API_KEY`).
+
+### 10. Hybrid Shared + Optional BYOK Gemini Keys (`backend/app/services/ai_key_service.py`, `backend/app/api/ai_settings.py`)
+- `users.encrypted_gemini_api_key` (nullable `Text`, migration `d4e5f6a7b8c9`) stores optional per-user keys encrypted via **Fernet** (`cryptography`) using `USER_API_KEY_ENCRYPTION_KEY`.
+- `resolve_effective_gemini_key(user)` runs per `/api/chat` request: personal decrypted key → shared `settings.gemini_api_key` → `503 MISSING_API_KEY`.
+- Decryption failures fail closed (`409 PERSONAL_KEY_DECRYPT_ERROR`) and never fall back silently to the shared key. Missing `USER_API_KEY_ENCRYPTION_KEY` disables personal-key storage (`503 ENCRYPTION_NOT_CONFIGURED`) without affecting shared-key usage.
+- Both `primary_llm` and `fallback_bound` receive the **exact same `effective_key`** via `build_default_llm(..., api_key=effective_key)`. Keys are never placed in JWT claims, profile responses, LangGraph state, MCP headers/tools, SSE events, or logs (and exception strings are scrubbed).
+- `GEMINI_API_KEY` and `USER_API_KEY_ENCRYPTION_KEY` are backend secrets only (`sync: false` in `render.yaml`) and must never use a `NEXT_PUBLIC_` prefix.
