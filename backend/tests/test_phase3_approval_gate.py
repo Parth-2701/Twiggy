@@ -1049,3 +1049,49 @@ async def test_chat_allergen_connectors_hinglish_and_followup(live_env):
     assert t2["state"]["extra_allergens"] == ["peanut", "shellfish"]
     assert all(tc["is_error"] and tc["output"]["code"] == "ALLERGEN_VIOLATION" for tc in t2["tool_calls"])
     assert t2["cart"]["item_count"] == 0
+
+
+@pytest.mark.anyio
+async def test_max_eta_injected_and_enforced_in_chat_guard(live_env):
+    base_url, sf = live_env
+    mcp_url = f"{base_url}/mcp"
+
+    user, tok = _new_user_and_token(base_url, sf, diet="veg", allergens=["peanut"], city="Bengaluru")
+    # Turn 1: "under 30 mins" -> search_restaurants receives injected max_eta=30,
+    # D0001 (ETA 42 min) is blocked with ETA_EXCEEDED, D2114 (ETA 20 min) succeeds!
+    llm1 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "search_restaurants", "args": {}, "id": "e1"}]),
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D0001", "quantity": 1}, "id": "e2"}]),
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D2114", "quantity": 1}, "id": "e3"}]),
+            AIMessage(content="", tool_calls=[{"name": "preview_order", "args": {}, "id": "e4"}]),
+            AIMessage(content="Added D2114 (ETA 20 min)."),
+        ]
+    )
+    with sf() as db:
+        r1 = await run_genie_turn(
+            db, user, message="order something spicy under 300 within 30 mins", bearer_token=tok, mcp_url=mcp_url, llm=llm1
+        )
+    assert r1["tool_calls"][0]["input"].get("max_eta") == 30
+    assert r1["tool_calls"][1]["is_error"] is True
+    assert r1["tool_calls"][1]["output"]["code"] == "ETA_EXCEEDED"
+    assert r1["tool_calls"][1]["output"]["blocked_by"] == "agent_chat_guard"
+    assert r1["tool_calls"][2]["is_error"] is False
+    assert r1["cart"]["eta_minutes"] <= 30
+    assert r1["state"]["max_eta"] == 30
+
+    # Turn 2: Raising ETA limit to 45 mins allows D0001 (ETA 42 min) after clearing cart
+    llm2 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "clear_cart", "args": {}, "id": "e5"}]),
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D0001", "quantity": 1}, "id": "e6"}]),
+            AIMessage(content="Added D0001 within 45 mins."),
+        ]
+    )
+    with sf() as db:
+        r2 = await run_genie_turn(
+            db, user, message="actually within 45 mins is fine", bearer_token=tok, conversation_id=r1["conversation_id"], mcp_url=mcp_url, llm=llm2
+        )
+    assert r2["state"]["max_eta"] == 45
+    assert r2["tool_calls"][1]["is_error"] is False
+    assert r2["cart"]["eta_minutes"] <= 45

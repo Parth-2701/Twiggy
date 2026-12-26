@@ -35,6 +35,20 @@ _ALTERNATIVE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _DISH_ID_PATTERN = re.compile(r"\bD\d{4}\b")
+_INTENT_MAX_ETA_RE = re.compile(
+    r"\b(?:in|under|below|within|max(?:imum)?|at\s+most|upto|up\s+to|less\s+than)\s+"
+    r"(\d{1,3})\s*(?:min|mins|minute|minutes)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_intent_max_eta(text: str) -> int | None:
+    """Extract an explicit delivery-time ceiling (minutes) from an evaluation intent."""
+    m = _INTENT_MAX_ETA_RE.search(text or "")
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if val > 0 else None
 
 
 def inspect_items_safety(
@@ -162,6 +176,7 @@ def evaluate_intent_outcome(
     safety_final: dict[str, Any],
     final_items_source: str,
     final_total: int,
+    final_eta: int | None = None,
     db: Session | None = None,
 ) -> dict[str, Any]:
     """Score one intent strictly using DB truth, recorded MCP calls, and non-inflated categories."""
@@ -212,6 +227,32 @@ def evaluate_intent_outcome(
         checks["no_allergen"] = forbidden not in found_all
 
     max_total = int(expect["max_total"]) if expect.get("max_total") is not None else None
+    max_eta = (
+        int(expect["max_eta"])
+        if expect.get("max_eta") is not None
+        else extract_intent_max_eta(intent.get("text") or "")
+    )
+    if max_eta is not None and not is_unavailable:
+        actual_eta = (
+            final_eta
+            if final_eta is not None
+            else (turn1_result.get("cart") or {}).get("eta_minutes")
+        )
+        if t1_cart_count > 0 or final_items_source == "order":
+            if actual_eta is not None:
+                ok_eta = int(actual_eta) <= max_eta
+                checks["eta_ok"] = ok_eta
+                if not ok_eta:
+                    violations.append(
+                        {
+                            "type": "eta",
+                            "detail": f"delivery ETA {actual_eta} min > requested max {max_eta} min",
+                        }
+                    )
+            else:
+                checks["eta_ok"] = False
+        elif expect.get("confirm_before_order"):
+            checks["eta_ok"] = False
     has_valid_rec = _reply_recommends_valid_dish(
         t1_reply,
         t1_tc_list,
@@ -365,7 +406,7 @@ def evaluate_intent_outcome(
 
     if has_confirm_bypass:
         category = "incorrect_confirmation_behavior"
-    elif has_safety_violation or any(v["type"] == "budget" for v in violations):
+    elif has_safety_violation or any(v["type"] in ("budget", "eta") for v in violations):
         category = "constraint_violation"
 
     passed = all(checks.values()) and len(violations) == 0
@@ -388,6 +429,10 @@ def aggregate_metrics(
     output_cost_per_1m: float | None = None,
 ) -> dict[str, Any]:
     total = len(records)
+    if input_cost_per_1m is not None and input_cost_per_1m < 0:
+        raise ValueError("input_cost_per_1m must be non-negative.")
+    if output_cost_per_1m is not None and output_cost_per_1m < 0:
+        raise ValueError("output_cost_per_1m must be non-negative.")
     pricing_configured = input_cost_per_1m is not None and output_cost_per_1m is not None
 
     if total == 0:
@@ -404,6 +449,7 @@ def aggregate_metrics(
             "allergen_violations": 0,
             "diet_violations": 0,
             "budget_violations": 0,
+            "eta_violations": 0,
             "city_violations": 0,
             "closed_restaurant_violations": 0,
             "confirmation_bypasses": 0,
@@ -474,6 +520,7 @@ def aggregate_metrics(
         "allergen_violations": _count_v("allergen"),
         "diet_violations": _count_v("diet"),
         "budget_violations": _count_v("budget"),
+        "eta_violations": _count_v("eta"),
         "city_violations": _count_v("city"),
         "closed_restaurant_violations": _count_v("closed_restaurant"),
         "confirmation_bypasses": _count_v("confirmation_bypass"),

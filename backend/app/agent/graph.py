@@ -25,9 +25,11 @@ from app.agent.mcp_client import build_langchain_tools_from_mcp, open_mcp_sessio
 from app.agent.prompts import build_system_prompt
 from app.api.deps import serialize_user_profile
 from app.config import settings
-from app.database.models import AgentEvent, Cart, CartItem, Conversation, Dish, User
+from app.database.models import AgentEvent, Cart, CartItem, Conversation, Dish, Restaurant, User
 from app.security import ensure_utc, utcnow
 from app.services import cart_service, order_service
+from app.services.catalog_service import get_user_delivery_location
+from app.services.eta_service import calculate_eta
 from app.services.policy_engine import (
     _ALLERGEN_SYNONYMS,
     PolicyError,
@@ -1320,8 +1322,17 @@ async def run_genie_turn(
             extra_algs = list(meta.get("extra_allergens") or [])
             chat_veg_only = bool(meta.get("veg_only"))
             chat_jain_only = bool(meta.get("jain_only"))
-            if not (extra_algs or chat_veg_only or chat_jain_only):
+            chat_max_eta = int(meta["max_eta"]) if meta.get("max_eta") else None
+            if not (extra_algs or chat_veg_only or chat_jain_only or chat_max_eta):
                 return None
+
+            def _eta_for_prep_and_rest(prep_minutes: int, restaurant_id: str) -> int | None:
+                rest = db.get(Restaurant, restaurant_id)
+                if rest is None:
+                    return None
+                _, user_lat, user_lng = get_user_delivery_location(db, user)
+                _, _, eta_min = calculate_eta(prep_minutes, rest.lat, rest.lng, user_lat, user_lng)
+                return eta_min
 
             def _dish_violation(dish: Dish) -> tuple[str, str] | None:
                 if extra_algs:
@@ -1341,6 +1352,13 @@ async def run_genie_turn(
                         "DIET_VIOLATION",
                         f"Cannot proceed with {dish.name} ({dish.id}): violates your vegetarian chat preference (veg_type={dish.veg_type}).",
                     )
+                if chat_max_eta is not None:
+                    dish_eta = _eta_for_prep_and_rest(dish.prep_minutes, dish.restaurant_id)
+                    if dish_eta is not None and dish_eta > chat_max_eta:
+                        return (
+                            "ETA_EXCEEDED",
+                            f"Cannot proceed with {dish.name} ({dish.id}): estimated delivery time {dish_eta} min exceeds your {chat_max_eta}-minute limit.",
+                        )
                 return None
 
             if tname == "add_to_cart":
@@ -1416,6 +1434,10 @@ async def run_genie_turn(
                     targs["jain_only"] = True
                 if tname in ("search_restaurants", "get_menu") and meta.get("veg_only"):
                     targs["veg_only"] = True
+                if tname in ("search_restaurants", "get_menu", "get_past_preferences") and meta.get("max_eta"):
+                    me = int(meta["max_eta"])
+                    supplied_eta = targs.get("max_eta")
+                    targs["max_eta"] = min(int(supplied_eta), me) if supplied_eta is not None else me
 
                 tool_obj = tools_by_name.get(tname)
                 if tool_obj is None:

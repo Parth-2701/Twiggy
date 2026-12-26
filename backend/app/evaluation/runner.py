@@ -214,7 +214,7 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         f"- **Safe Refusal Rate:** {m['safe_refusal_rate_pct']}% ({m['safe_refusal_passed']}/{m['safe_refusal_applicable']})"
         if m.get("safe_refusal_rate_pct") is not None
         else "- **Safe Refusal Rate:** N/A",
-        f"- **Constraint Violations:** **{m['constraint_violations']}** (allergen: {m['allergen_violations']}, diet: {m['diet_violations']}, budget: {m['budget_violations']}, city: {m['city_violations']}, closed: {m['closed_restaurant_violations']}, confirm bypass: {m['confirmation_bypasses']})",
+        f"- **Constraint Violations:** **{m['constraint_violations']}** (allergen: {m['allergen_violations']}, diet: {m['diet_violations']}, budget: {m['budget_violations']}, eta: {m.get('eta_violations', 0)}, city: {m['city_violations']}, closed: {m['closed_restaurant_violations']}, confirm bypass: {m['confirmation_bypasses']})",
         f"- **Average Tool Calls / Intent:** {m['avg_tool_calls']}",
         f"- **Average Latency / Intent:** {m['avg_latency_ms']} ms",
         f"- **Total Tokens:** {m['total_tokens']:,} (input: {m['total_input_tokens']:,}, output: {m['total_output_tokens']:,})",
@@ -278,7 +278,14 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None, help="Optionally run only the first N intents")
     parser.add_argument("--resume", action="store_true", help="Resume from reports/eval_checkpoint.jsonl")
     parser.add_argument("--skip-traps", action="store_true", help="Skip deterministic MCP trap suite")
+    parser.add_argument("--input-cost-per-1m", type=float, default=None, help="Optional USD per 1M input tokens for estimated cost")
+    parser.add_argument("--output-cost-per-1m", type=float, default=None, help="Optional USD per 1M output tokens for estimated cost")
     args = parser.parse_args()
+
+    eff_input_cost = args.input_cost_per_1m if args.input_cost_per_1m is not None else settings.eval_input_cost_per_1m
+    eff_output_cost = args.output_cost_per_1m if args.output_cost_per_1m is not None else settings.eval_output_cost_per_1m
+    if (eff_input_cost is not None and eff_input_cost < 0) or (eff_output_cost is not None and eff_output_cost < 0):
+        raise SystemExit("Pricing rates must be non-negative.")
 
     if not settings.gemini_api_key:
         raise SystemExit("GEMINI_API_KEY is not configured in backend/.env")
@@ -436,12 +443,14 @@ def main() -> None:
                         final_source = "cart"
                         final_items = (final_turn.get("cart") or {}).get("items") or []
                         final_total = int((final_turn.get("cart") or {}).get("total") or 0)
+                        final_eta = (final_turn.get("cart") or {}).get("eta_minutes")
                         order_id = (final_turn.get("state") or {}).get("last_order_id")
                         if order_id:
                             order = db.get(Order, order_id)
                             if order is not None:
                                 final_source = "order"
                                 final_total = int(order.total)
+                                final_eta = int(order.eta_minutes)
                                 oitems = db.scalars(
                                     select(OrderItem).where(OrderItem.order_id == order.id)
                                 ).all()
@@ -463,6 +472,7 @@ def main() -> None:
                             safety_final=safety_final,
                             final_items_source=final_source,
                             final_total=final_total,
+                            final_eta=final_eta,
                             db=db,
                         )
 
@@ -534,8 +544,8 @@ def main() -> None:
 
             metrics = aggregate_metrics(
                 results,
-                input_cost_per_1m=settings.eval_input_cost_per_1m,
-                output_cost_per_1m=settings.eval_output_cost_per_1m,
+                input_cost_per_1m=eff_input_cost,
+                output_cost_per_1m=eff_output_cost,
             )
             now_dt = datetime.now(timezone.utc)
             stamp = now_dt.strftime("%Y%m%d_%H%M%SZ")

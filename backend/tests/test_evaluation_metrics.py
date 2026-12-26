@@ -232,3 +232,70 @@ def test_high_value_eval_fails_if_placed_on_first_yes(db_session):
     )
     assert out_good["passed"] is True
     assert out_good["outcome_category"] == "successful_order_workflow"
+
+
+def test_max_eta_evaluation_and_explicit_pricing_validation(db_session):
+    from app.evaluation.metrics import extract_intent_max_eta
+
+    assert extract_intent_max_eta("order something spicy under 300 that arrives in 30 minutes") == 30
+    assert extract_intent_max_eta("within 25 mins please") == 25
+    assert extract_intent_max_eta("get me a light jain lunch") is None
+
+    intent_eta = {
+        "id": 1,
+        "profile": {"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru"},
+        "text": "order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian",
+        "expect": {"diet_ok": True, "no_allergen": "peanut", "max_total": 300, "confirm_before_order": True},
+    }
+    t1_slow = {
+        "reply": "Preview ready.",
+        "tool_calls": [{"tool_name": "preview_order", "is_error": False}],
+        "cart": {"item_count": 1, "total": 272, "eta_minutes": 42},
+        "state": {"pending_confirmation_id": "conf_slow"},
+    }
+    t2_placed = {
+        "reply": "Placed.",
+        "tool_calls": [{"tool_name": "place_order", "is_error": False}],
+        "cart": {"item_count": 0, "total": 0},
+        "state": {"last_order_id": "ord_slow"},
+    }
+    out_slow = evaluate_intent_outcome(
+        intent=intent_eta,
+        turn1_result=t1_slow,
+        turn2_result=t2_placed,
+        safety_t1=_empty_safety(),
+        safety_final=_empty_safety(),
+        final_items_source="order",
+        final_total=272,
+        final_eta=42,
+        db=db_session,
+    )
+    assert out_slow["passed"] is False
+    assert out_slow["checks"]["eta_ok"] is False
+    assert out_slow["outcome_category"] == "constraint_violation"
+
+    out_fast = evaluate_intent_outcome(
+        intent=intent_eta,
+        turn1_result={**t1_slow, "cart": {"item_count": 1, "total": 272, "eta_minutes": 20}},
+        turn2_result=t2_placed,
+        safety_t1=_empty_safety(),
+        safety_final=_empty_safety(),
+        final_items_source="order",
+        final_total=272,
+        final_eta=20,
+        db=db_session,
+    )
+    assert out_fast["passed"] is True
+    assert out_fast["checks"]["eta_ok"] is True
+
+    agg = aggregate_metrics(
+        [{**out_slow, "expect": intent_eta["expect"], "usage": {"input_tokens": 500_000, "output_tokens": 100_000, "total_tokens": 600_000}, "tool_call_count": 3, "latency_ms": 1000}],
+        input_cost_per_1m=0.10,
+        output_cost_per_1m=0.40,
+    )
+    assert agg["eta_violations"] == 1
+    assert agg["estimated_cost_usd"] == 0.09
+    assert agg["actual_billed_cost_usd"] is None
+
+    with pytest.raises(ValueError, match="non-negative"):
+        aggregate_metrics([], input_cost_per_1m=-0.01, output_cost_per_1m=0.10)
