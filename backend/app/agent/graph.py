@@ -25,10 +25,15 @@ from app.agent.mcp_client import build_langchain_tools_from_mcp, open_mcp_sessio
 from app.agent.prompts import build_system_prompt
 from app.api.deps import serialize_user_profile
 from app.config import settings
-from app.database.models import AgentEvent, Conversation, Dish, User
+from app.database.models import AgentEvent, Cart, CartItem, Conversation, Dish, User
 from app.security import ensure_utc, utcnow
 from app.services import cart_service
-from app.services.policy_engine import PolicyError
+from app.services.policy_engine import (
+    _ALLERGEN_SYNONYMS,
+    PolicyError,
+    get_allergen_violations,
+    is_diet_allowed,
+)
 
 MAX_TOOL_ITERATIONS = 8
 MAX_HISTORY_MESSAGES = 24
@@ -196,15 +201,166 @@ _ETA_PATTERN = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-_JAIN_PATTERN = re.compile(r"\bjain\b", re.IGNORECASE)
+_JAIN_HIGH_PATTERN = re.compile(r"(?<!not\s)(?<!non\s)(?<!non-)\bjain\b", re.IGNORECASE)
+_NON_JAIN_SWITCH_PATTERN = re.compile(
+    r"\b(?:not\s+jain|non[\s-]?jain|regular\s+veg|normal\s+veg|no\s+longer\s+jain)\b",
+    re.IGNORECASE,
+)
+_VEG_HIGH_PATTERN = re.compile(
+    r"\b(?:"
+    r"(?:i\s*(?:am|'m)\s+(?:a\s+)?|strictly\s+|only\s+|pure\s+|just\s+|want\s+)?"
+    r"(?<!non[\s-])(?<!not\s)(?<!not\sa\s)veg(?:etarian)?"
+    r"|no\s+(?:meat|chicken|mutton|fish|non[\s-]?veg(?:etarian)?)"
+    r"|without\s+(?:meat|chicken|mutton|fish|non[\s-]?veg(?:etarian)?)"
+    r")\b",
+    re.IGNORECASE,
+)
+_VEG_NEGATED_PATTERN = re.compile(
+    r"\b(?:not\s+(?:a\s+)?veg(?:etarian)?|no\s+longer\s+veg(?:etarian)?|non[\s-]?veg(?:etarian)?)\b",
+    re.IGNORECASE,
+)
+_NONVEG_SWITCH_PATTERN = re.compile(
+    r"(?<!no\s)(?<!without\s)(?<!avoid\s)(?<!skip\s)(?<!allergic to\s)(?<!allergy to\s)(?<!don't eat\s)(?<!dont eat\s)(?<!don't want\s)(?<!dont want\s)(?<!cannot eat\s)(?<!can't eat\s)(?<!can't have\s)(?<!cannot have\s)"
+    r"\b(?:chicken|mutton|lamb|fish|prawn|prawns|shrimp|crab|seafood|beef|pork|meat|keema|kebab|non[\s-]?veg(?:etarian)?)\b"
+    r"(?!\s+(?:free|allergy|intolerant|intolerance))",
+    re.IGNORECASE,
+)
+_EGG_POSITIVE_PATTERN = re.compile(
+    r"(?<!no\s)(?<!without\s)(?<!avoid\s)(?<!skip\s)(?<!allergic to\s)(?<!allergy to\s)(?<!don't eat\s)(?<!dont eat\s)(?<!don't want\s)(?<!dont want\s)(?<!cannot eat\s)(?<!can't eat\s)(?<!can't have\s)(?<!cannot have\s)"
+    r"\b(?:egg|eggs|omelette|omelet|bhurji|eggetarian)\b"
+    r"(?!\s+(?:free|allergy|intolerant|intolerance)|less)",
+    re.IGNORECASE,
+)
+_ALLERGEN_TERM_ALT = "|".join(
+    re.escape(k).replace(r"\ ", r"[\s_-]+")
+    for k in sorted(_ALLERGEN_SYNONYMS.keys(), key=len, reverse=True)
+)
+_ALLERGEN_LIST_SEP = r"(?:\s*,\s*(?:and|or)\s+|\s*(?:,|and|or|/|\+)\s*)"
+_CHAT_ALLERGEN_PATTERN = re.compile(
+    rf"\b(?:"
+    rf"(?:allergic\s+to|allergy\s+(?:to|for|with)|intolerant\s+to|sensitive\s+to|"
+    rf"avoid|skip|no|without|free\s+of|can'?t\s+(?:eat|have)|cannot\s+(?:eat|have)|"
+    rf"don'?t\s+(?:eat|have|want)|do\s+not\s+(?:eat|have|want))\s+"
+    rf"(?P<list>(?:{_ALLERGEN_TERM_ALT})(?:{_ALLERGEN_LIST_SEP}(?:no\s+)?(?:{_ALLERGEN_TERM_ALT}))*)"
+    rf"|(?P<suff>{_ALLERGEN_TERM_ALT})[\s_-]+(?:free|allergy|intolerant|intolerance)"
+    rf")\b",
+    re.IGNORECASE,
+)
+_ALLERGEN_SINGLE_TERM_RE = re.compile(rf"\b(?:{_ALLERGEN_TERM_ALT})\b", re.IGNORECASE)
+
+
+def _extract_chat_allergens(text: str) -> list[str]:
+    """Extract canonical allergen restrictions explicitly negated/avoided in chat."""
+    found: set[str] = set()
+    for match in _CHAT_ALLERGEN_PATTERN.finditer(text or ""):
+        chunk = match.group("list") or match.group("suff") or ""
+        for tm in _ALLERGEN_SINGLE_TERM_RE.finditer(chunk):
+            key = " ".join(tm.group(0).lower().replace("_", " ").replace("-", " ").split())
+            mapped = _ALLERGEN_SYNONYMS.get(key)
+            if mapped:
+                found.update(mapped)
+    return sorted(found)
+
+
+_HARMLESS_NO_IDIOMS = (
+    "no problem",
+    "no problems",
+    "no worries",
+    "no issue",
+    "no issues",
+    "no doubt",
+    "no hesitation",
+    "no objection",
+    "no objections",
+    "no change",
+    "no changes",
+    "no edit",
+    "no edits",
+)
+
+_AFFIRMATIVE_SOLO = {
+    "yes",
+    "yeah",
+    "yep",
+    "yup",
+    "sure",
+    "ok",
+    "okay",
+    "alright",
+    "confirm",
+    "confirmed",
+    "proceed",
+    "approve",
+    "approved",
+    "definitely",
+    "absolutely",
+    "of course",
+    "go ahead",
+    "place it",
+    "place order",
+    "place the order",
+    "book it",
+    "order it",
+    "do it",
+    "i confirm",
+    "haan",
+    "haa",
+    "han",
+    "ha",
+    "haanji",
+    "haan ji",
+    "hanji",
+    "ji haan",
+    "bilkul",
+    "kar do",
+    "kardo",
+    "kar de",
+    "karde",
+}
+
+_AFFIRMATIVE_ACTION_RE = re.compile(
+    r"\b(?:place|confirm|confirmed|proceed|go\s+ahead|book|order|approve|approved|"
+    r"do\s+it|send\s+it|lock\s+it\s+in|kar\s+do|kardo|kar\s+de|karde|kar\s+dijiye|"
+    r"bhej\s+do|manga\s+lo|done)\b",
+    re.IGNORECASE,
+)
+_AFFIRMATIVE_ALLOWED_FILLER_RE = re.compile(
+    r"^(?:yes|yeah|yep|yup|sure|ok|okay|alright|fine|great|perfect|awesome|cool|nice|"
+    r"sounds|looks|good|all|definitely|absolutely|totally|really|of|course|please|pls|plz|"
+    r"i|i'm|im|am|we|let's|lets|confirm|confirmed|place|proceed|go|ahead|with|and|then|"
+    r"book|order|approve|approved|do|send|lock|in|it|this|that|the|my|for|me|now|right|"
+    r"just|to|you|can|may|haan|haa|han|ha|ji|haanji|hanji|bilkul|chalo|thik|theek|sahi|"
+    r"hai|kar|kardo|de|karde|dijiye|bhej|manga|lo|bhai|yaar|boss|done)+$",
+    re.IGNORECASE,
+)
+
+
+def _has_hard_negative(text: str) -> bool:
+    """Return True if text contains a genuine negative/edit/hesitation marker."""
+    cleaned = re.sub(r"[^\w\s']", " ", (text or "").strip().lower())
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return False
+    for idiom in _HARMLESS_NO_IDIOMS:
+        cleaned = re.sub(rf"\b{re.escape(idiom)}\b", " ", cleaned)
+    cleaned = " ".join(cleaned.split())
+    for marker in _NEGATIVE_MARKERS:
+        if re.search(rf"\b{re.escape(marker)}\b", cleaned):
+            return True
+    return False
 
 
 def classify_user_reply(text: str) -> str:
-    """Deterministically classify a user reply as 'affirmative', 'negative', or 'ambiguous'."""
+    """Classify a user reply as 'affirmative', 'negative', or 'ambiguous'.
+
+    Strips harmless idioms ('no problem', 'no worries', 'no changes') before checking
+    negative/edit markers, accepts natural English and Hinglish confirmation phrases
+    (e.g. 'confirm the order', 'yes go ahead and place it', 'haan kar do',
+    'no problem, go ahead'), and leaves unusual non-negative replies as 'ambiguous'
+    so run_genie_turn can optionally resolve them with a single live Gemini call.
+    """
     raw = (text or "").strip().lower()
-    if not raw:
-        return "ambiguous"
-    if "?" in raw:
+    if not raw or "?" in raw:
         return "ambiguous"
 
     cleaned = re.sub(r"[^\w\s']", " ", raw)
@@ -212,22 +368,71 @@ def classify_user_reply(text: str) -> str:
     if not cleaned:
         return "ambiguous"
 
-    # Negative / edit intent always wins over embedded affirmatives ("yes, wait, make it two")
+    # Strip harmless "no <idiom>" phrases so "no problem, go ahead" is not read as a refusal.
+    without_idioms = cleaned
+    for idiom in _HARMLESS_NO_IDIOMS:
+        without_idioms = re.sub(rf"\b{re.escape(idiom)}\b", " ", without_idioms)
+    without_idioms = " ".join(without_idioms.split())
+
+    # Genuine negative / edit intent always wins ("yes, wait, make it two").
     for marker in _NEGATIVE_MARKERS:
-        if re.search(rf"\b{re.escape(marker)}\b", cleaned):
+        if re.search(rf"\b{re.escape(marker)}\b", without_idioms):
             return "negative"
 
-    if cleaned in _EXACT_AFFIRMATIVES:
+    if cleaned in _AFFIRMATIVE_SOLO or without_idioms in _AFFIRMATIVE_SOLO:
         return "affirmative"
 
-    # Explicit confirmation prefix with short harmless tail (e.g. "yes please place my order")
-    if re.match(
-        r"^(?:yes|yeah|yep|confirm(?:ed)?)\s+(?:please\s+)?(?:place|confirm|proceed|go ahead|book|order)(?:\s+(?:the|my|this))?(?:\s+order)?$",
-        cleaned,
+    if cleaned in _EXACT_AFFIRMATIVES or without_idioms in _EXACT_AFFIRMATIVES:
+        return "affirmative"
+
+    # Accept natural English/Hinglish confirmation sentences (<= 12 words, explicit
+    # action verb, and every word is a known harmless confirmation/filler word).
+    tokens = without_idioms.split()
+    if (
+        tokens
+        and len(tokens) <= 12
+        and _AFFIRMATIVE_ACTION_RE.search(without_idioms)
+        and all(_AFFIRMATIVE_ALLOWED_FILLER_RE.match(tok) for tok in tokens)
     ):
         return "affirmative"
 
     return "ambiguous"
+
+
+async def _classify_ambiguous_reply_with_llm(text: str, pending_total: Any) -> str:
+    """Resolve unusual confirmation phrasing using a single tiny Gemini call when a preview is pending.
+
+    Only called when deterministic classify_user_reply() returned 'ambiguous' AND there are
+    no question marks or hard negative/edit markers. Fails closed to 'ambiguous'.
+    """
+    if not settings.gemini_api_key or not text.strip():
+        return "ambiguous"
+    if "?" in text or _has_hard_negative(text):
+        return "ambiguous"
+    prompt = (
+        f"A user was shown an order preview (total: ₹{pending_total}) and asked to confirm placing it. "
+        f"Their reply is: {text.strip()!r}\n"
+        "Classify their intent as exactly ONE word:\n"
+        "- AFFIRMATIVE: unambiguous consent to place the order now (English or Hinglish).\n"
+        "- NEGATIVE: refusal, cancellation, hesitation, or request to edit/change anything.\n"
+        "- AMBIGUOUS: compliment, question, off-topic remark, or unclear consent.\n"
+        "Reply with ONLY one word: AFFIRMATIVE, NEGATIVE, or AMBIGUOUS."
+    )
+    try:
+        clf_llm = ChatGoogleGenerativeAI(
+            model=settings.gemini_model,
+            google_api_key=settings.gemini_api_key,
+            temperature=0,
+        )
+        resp = await clf_llm.ainvoke([HumanMessage(content=prompt)])
+        verdict = _message_to_text(resp).strip().upper().split()[0].strip(".,!:")
+        if verdict == "AFFIRMATIVE":
+            return "affirmative"
+        if verdict == "NEGATIVE":
+            return "negative"
+        return "ambiguous"
+    except Exception:
+        return "ambiguous"
 
 
 def _parse_positive_int(raw: str) -> int | None:
@@ -292,8 +497,39 @@ def _extract_constraints(
     # Spice preference is intentionally NOT regex-extracted (not an M5 guardrail);
     # the LLM handles negations, swaps, questions, and Hinglish via tool min_spice/max_spice.
     updated.pop("min_spice", None)
-    if _JAIN_PATTERN.search(raw):
-        updated["jain_only"] = True
+
+    # Chat-stated allergen restrictions (strictly additive for this conversation;
+    # never weakens the authenticated user's saved DB profile).
+    new_allergens = _extract_chat_allergens(raw)
+    if new_allergens:
+        merged_allergens = set(updated.get("extra_allergens") or [])
+        merged_allergens.update(new_allergens)
+        updated["extra_allergens"] = sorted(merged_allergens)
+
+    # Chat-stated diet constraints with clean unsticking when user switches back
+    # (e.g. "something for my jain friend" -> "now chicken for me").
+    # Note: DB profile diet is always enforced independently by the backend.
+    has_nonveg_switch = bool(_NONVEG_SWITCH_PATTERN.search(raw))
+    has_non_jain_switch = bool(_NON_JAIN_SWITCH_PATTERN.search(raw))
+    has_egg_switch = bool(_EGG_POSITIVE_PATTERN.search(raw)) and "egg" not in new_allergens
+    has_jain_req = bool(_JAIN_HIGH_PATTERN.search(raw)) and not has_non_jain_switch
+    has_veg_req = bool(_VEG_HIGH_PATTERN.search(raw)) and not bool(_VEG_NEGATED_PATTERN.search(raw))
+
+    if has_nonveg_switch and not has_veg_req:
+        updated.pop("jain_only", None)
+        updated.pop("veg_only", None)
+    elif has_non_jain_switch:
+        updated.pop("jain_only", None)
+        if has_veg_req:
+            updated["veg_only"] = True
+    elif has_egg_switch and not has_jain_req and not has_veg_req:
+        updated.pop("jain_only", None)
+        updated.pop("veg_only", None)
+    else:
+        if has_jain_req:
+            updated["jain_only"] = True
+        if has_veg_req:
+            updated["veg_only"] = True
     return updated
 
 
@@ -637,6 +873,8 @@ def _update_conv_state_from_turn(
             state.pop("max_eta", None)
             state.pop("min_spice", None)
             state.pop("jain_only", None)
+            state.pop("veg_only", None)
+            state.pop("extra_allergens", None)
             hv_stage = "none"
 
     # Negative reply explicitly invalidates any pending preview/approval
@@ -769,6 +1007,19 @@ async def run_genie_turn(
     prior_pending_hv: bool = bool(prior_meta.get("pending_requires_hv"))
     prior_hv_stage: str = prior_meta.get("high_value_ack_stage", "none")
 
+    # Only invoke the tiny Gemini intent classifier when a preview is actively pending,
+    # fast-path returned 'ambiguous', and we are running against live Gemini (not mocked tests).
+    if (
+        reply_class == "ambiguous"
+        and prior_pending_conf
+        and llm is None
+        and "?" not in message
+        and not _has_hard_negative(message)
+    ):
+        reply_class = await _classify_ambiguous_reply_with_llm(
+            message, prior_meta.get("pending_total")
+        )
+
     target_mcp_url = mcp_url or settings.mcp_base_url
     trace: list[dict[str, Any]] = []
     usage_totals = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
@@ -900,6 +1151,66 @@ async def run_genie_turn(
                 )
             return None
 
+        def _check_chat_safety_guard(tname: str, args: dict[str, Any]) -> dict[str, Any] | None:
+            extra_algs = list(meta.get("extra_allergens") or [])
+            chat_veg_only = bool(meta.get("veg_only"))
+            chat_jain_only = bool(meta.get("jain_only"))
+            if not (extra_algs or chat_veg_only or chat_jain_only):
+                return None
+
+            def _dish_violation(dish: Dish) -> tuple[str, str] | None:
+                if extra_algs:
+                    bad = get_allergen_violations(dish, extra_algs)
+                    if bad:
+                        return (
+                            "ALLERGEN_VIOLATION",
+                            f"Cannot proceed with {dish.name} ({dish.id}): contains chat-restricted allergen(s) {', '.join(bad)}.",
+                        )
+                if chat_jain_only and not is_diet_allowed(dish, user.diet, jain_only=True):
+                    return (
+                        "DIET_VIOLATION",
+                        f"Cannot proceed with {dish.name} ({dish.id}): violates your Jain-only chat preference (veg_type={dish.veg_type}, jain_friendly={bool(dish.jain_friendly)}).",
+                    )
+                if chat_veg_only and not is_diet_allowed(dish, "veg"):
+                    return (
+                        "DIET_VIOLATION",
+                        f"Cannot proceed with {dish.name} ({dish.id}): violates your vegetarian chat preference (veg_type={dish.veg_type}).",
+                    )
+                return None
+
+            if tname == "add_to_cart":
+                did = str(args.get("dish_id") or "").strip().upper()
+                dish = db.get(Dish, did) if did else None
+                if dish is not None:
+                    viol = _dish_violation(dish)
+                    if viol is not None:
+                        return {
+                            "tool_name": tname,
+                            "code": viol[0],
+                            "message": viol[1],
+                            "blocked_by": "agent_chat_guard",
+                        }
+            elif tname in ("preview_order", "place_order"):
+                db.expire_all()
+                cart = db.scalars(
+                    select(Cart).where(Cart.user_id == user.id, Cart.status == "ACTIVE")
+                ).first()
+                if cart is not None:
+                    c_items = db.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all()
+                    for ci in c_items:
+                        dish = db.get(Dish, ci.dish_id)
+                        if dish is None:
+                            continue
+                        viol = _dish_violation(dish)
+                        if viol is not None:
+                            return {
+                                "tool_name": tname,
+                                "code": viol[0],
+                                "message": f"{viol[1]} Remove or swap it before checking out.",
+                                "blocked_by": "agent_chat_guard",
+                            }
+            return None
+
         async def run_tools_node(state: GenieState) -> dict[str, Any]:
             last = state["messages"][-1]
             tool_messages: list[ToolMessage] = []
@@ -908,7 +1219,7 @@ async def run_genie_turn(
                 targs = dict(tc.get("args") or {})
                 tc_id = tc.get("id") or tname
 
-                blocked = _check_gate(tname, targs)
+                blocked = _check_gate(tname, targs) or _check_chat_safety_guard(tname, targs)
                 if blocked is not None:
                     record = {
                         "tool_name": tname,
@@ -931,13 +1242,15 @@ async def run_genie_turn(
                     )
                     continue
 
-                # Propagate active request constraints deterministically into cart mutations
+                # Propagate active request constraints deterministically into tool calls
                 if tname in ("add_to_cart", "update_cart_item") and meta.get("active_budget"):
                     ab = int(meta["active_budget"])
                     supplied = targs.get("max_total")
                     targs["max_total"] = min(int(supplied), ab) if supplied is not None else ab
-                if tname == "add_to_cart" and meta.get("jain_only"):
+                if tname in ("search_restaurants", "get_menu", "add_to_cart") and meta.get("jain_only"):
                     targs["jain_only"] = True
+                if tname in ("search_restaurants", "get_menu") and meta.get("veg_only"):
+                    targs["veg_only"] = True
 
                 tool_obj = tools_by_name.get(tname)
                 if tool_obj is None:

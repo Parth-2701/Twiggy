@@ -143,6 +143,7 @@ def preview_order(db: Session, user: User) -> dict[str, Any]:
     now = utcnow()
     expires_at = now + timedelta(seconds=settings.order_confirmation_ttl_seconds)
     requires_high_value_ack = total > settings.high_value_order_threshold
+    exceeds_profile_budget = bool(user.default_budget is not None and total > user.default_budget)
     confirmation_id = f"conf_{secrets.token_urlsafe(18)}"
 
     confirmation = OrderConfirmation(
@@ -184,6 +185,13 @@ def preview_order(db: Session, user: User) -> dict[str, Any]:
             for item, dish in paired
         ],
         "total": total,
+        "profile_budget": user.default_budget,
+        "exceeds_profile_budget": exceeds_profile_budget,
+        "profile_budget_warning": (
+            f"This order total (₹{total}) exceeds your default profile budget of ₹{user.default_budget}."
+            if exceeds_profile_budget
+            else None
+        ),
         "active_budget": cart.active_budget,
         "eta_minutes": eta_minutes,
         "delivery_address": address_snapshot,

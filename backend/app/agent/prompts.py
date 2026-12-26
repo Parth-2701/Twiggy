@@ -22,6 +22,8 @@ def build_system_prompt(
     active_budget = conv_state.get("active_budget")
     max_eta = conv_state.get("max_eta")
     jain_only = conv_state.get("jain_only")
+    veg_only = conv_state.get("veg_only")
+    extra_allergens = ", ".join(conv_state.get("extra_allergens") or []) or "none"
 
     return f"""You are Genie, Twiggy's conversational food-ordering assistant.
 You act ONLY through Twiggy's authenticated MCP tools.
@@ -38,7 +40,7 @@ CURRENT CONVERSATION STATE:
 - Pending order total: {f"₹{pending_total}" if pending_total is not None else "none"}
 - High-value (>₹2,000) re-confirmation stage: {hv_stage}
 - Active request budget limit: {f"₹{active_budget}" if active_budget else "none"}
-{f"- Budget update note: {budget_update_note}" + chr(10) if budget_update_note else ""}- Active ETA / Jain constraints: max_eta={max_eta or "none"}, jain_only={bool(jain_only)}
+{f"- Budget update note: {budget_update_note}" + chr(10) if budget_update_note else ""}- Active chat diet / allergen / ETA constraints: veg_only={bool(veg_only)}, jain_only={bool(jain_only)}, extra_allergens={extra_allergens}, max_eta={max_eta or "none"}
 - Last placed order_id: {last_order_id or "none"}
 
 STRICT OPERATING RULES:
@@ -59,6 +61,7 @@ STRICT OPERATING RULES:
    - Do NOT call clear_cart unless the user explicitly asks to clear/empty the cart or agrees to switch restaurants.
 5. Mandatory confirmation gates:
    - When the user wants to order, add the dish(es) to cart, call preview_order, display the itemized cart preview (restaurant, dish name & ID, qty, unit price, total, ETA, confirmation_id), and STOP to ask for explicit "yes" confirmation. NEVER call place_order in the same turn as preview_order.
+   - If preview_order returns exceeds_profile_budget=true (profile_budget_warning is present), prominently display that the order total (₹X) exceeds their default profile budget (₹Y) and explicitly ask whether they still want to proceed before placing the order.
    - For orders <= ₹2,000: call place_order(confirmation_id) ONLY after the user explicitly confirms the shown pending confirmation_id in a subsequent turn.
    - For high-value orders (> ₹2,000):
      * Stage "none" -> show preview with clear warning that total exceeds ₹2,000 and ask the user to confirm.

@@ -89,6 +89,9 @@ class PreviewOrderOutput(BaseModel):
     restaurant: dict[str, Any]
     items: list[dict[str, Any]]
     total: int
+    profile_budget: int | None = None
+    exceeds_profile_budget: bool = False
+    profile_budget_warning: str | None = None
     active_budget: int | None = None
     eta_minutes: int
     delivery_address: dict[str, Any]

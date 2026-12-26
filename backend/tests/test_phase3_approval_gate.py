@@ -101,9 +101,35 @@ def _new_user_and_token(base_url: str, session_factory, *, diet="veg", allergens
 
 
 def test_consent_classifier_matrix():
-    for yes_text in ("yes", "Yes!", "yes, please place the order", "confirm", "go ahead", "ok", "okay confirm"):
+    for yes_text in (
+        "yes",
+        "Yes!",
+        "yes, please place the order",
+        "confirm",
+        "confirm the order",
+        "yes go ahead and place it",
+        "haan kar do",
+        "no problem, go ahead",
+        "sounds good, place it",
+        "chalo order kar do",
+        "yes please confirm and place the order",
+        "yup do it",
+        "definitely order it",
+        "go ahead",
+        "ok",
+        "okay confirm",
+    ):
         assert classify_user_reply(yes_text) == "affirmative", yes_text
-    for no_text in ("no", "nope", "no, don't place it", "cancel", "swap it", "yes, wait, make it two", "actually change it"):
+    for no_text in (
+        "no",
+        "nope",
+        "no, don't place it",
+        "no problem, swap it",
+        "cancel",
+        "swap it",
+        "yes, wait, make it two",
+        "actually change it",
+    ):
         assert classify_user_reply(no_text) == "negative", no_text
     for amb_text in ("yes?", "how spicy is it?", "looks nice", "hmmm", "tell me more", ""):
         assert classify_user_reply(amb_text) == "ambiguous", amb_text
@@ -342,7 +368,7 @@ def test_extract_constraints_separates_budget_from_non_budget_units() -> None:
         ("under 300 rs", {}, {"active_budget": 300}),
         ("under 300 rupees", {}, {"active_budget": 300}),
         ("300 rs ke andar", {}, {"active_budget": 300}),
-        ("300 ke andar spicy veg", {}, {"active_budget": 300}),
+        ("300 ke andar spicy veg", {}, {"active_budget": 300, "veg_only": True}),
         ("30 min ke andar", {}, {"max_eta": 30}),
         ("30 min or less", {}, {"max_eta": 30}),
         # Ambiguous bare number + food/count noun left to LLM (Option B)
@@ -645,3 +671,134 @@ async def test_empty_reply_fallback_is_honest_at_tool_limit_and_empty_cart(live_
         r4 = await run_genie_turn(db, user4, message="add D0001", bearer_token=tok4, mcp_url=mcp_url, llm=llm4)
     assert "done!" not in r4["reply"].lower()
     assert "1 item(s) (₹343)" in r4["reply"]
+
+
+@pytest.mark.anyio
+async def test_chat_stated_allergens_diet_jain_unstick_and_preview_profile_budget(live_env) -> None:
+    from app.agent.graph import _extract_constraints
+
+    base_url, sf = live_env
+    mcp_url = f"{base_url}/mcp"
+
+    # Unit checks for extraction & Jain unsticking
+    m_jain = _extract_constraints("something for my jain friend", {})
+    assert m_jain.get("jain_only") is True
+    assert _extract_constraints("make it two", m_jain).get("jain_only") is True
+    m_chicken = _extract_constraints("now chicken for me", m_jain)
+    assert "jain_only" not in m_chicken and "veg_only" not in m_chicken
+    m_reg_veg = _extract_constraints("not jain, regular veg for me", m_jain)
+    assert "jain_only" not in m_reg_veg and m_reg_veg.get("veg_only") is True
+
+    m_brief = _extract_constraints(
+        "order something spicy under ₹300 that arrives in 30 minutes, no peanuts, I am vegetarian",
+        {},
+    )
+    assert m_brief["active_budget"] == 300
+    assert m_brief["max_eta"] == 30
+    assert m_brief["extra_allergens"] == ["peanut"]
+    assert m_brief["veg_only"] is True
+    assert _extract_constraints("I'm allergic to nuts and dairy", {})["extra_allergens"] == [
+        "dairy",
+        "peanut",
+        "tree_nut",
+    ]
+    assert "extra_allergens" not in _extract_constraints("no problem, go ahead", {})
+
+    # Live MCP agent_chat_guard: nonveg profile with NO profile allergens
+    user, tok = _new_user_and_token(base_url, sf, diet="nonveg", allergens=[], city="Bengaluru")
+    # Set default_budget=300 via PATCH /api/profile for Issue 4 check
+    httpx2.patch(f"{base_url}/api/profile", headers={"Authorization": f"Bearer {tok}"}, json={"budget": 300}, timeout=5.0)
+
+    # 1. Chat-stated peanut allergy blocks D0010 (peanut)
+    llm1 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D0010", "quantity": 1}, "id": "ca1"}]),
+            AIMessage(content="Blocked D0010 due to peanuts."),
+        ]
+    )
+    with sf() as db:
+        r1 = await run_genie_turn(db, user, message="I'm allergic to peanuts", bearer_token=tok, mcp_url=mcp_url, llm=llm1)
+    conv_id = r1["conversation_id"]
+    assert r1["tool_calls"][0]["is_error"] is True
+    assert r1["tool_calls"][0]["output"]["code"] == "ALLERGEN_VIOLATION"
+    assert r1["tool_calls"][0]["output"]["blocked_by"] == "agent_chat_guard"
+    assert r1["cart"]["item_count"] == 0
+
+    # 2. Chat-stated vegetarian blocks D0002 (nonveg)
+    llm2 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D0002", "quantity": 1}, "id": "cv1"}]),
+            AIMessage(content="Blocked D0002 due to veg preference."),
+        ]
+    )
+    with sf() as db:
+        r2 = await run_genie_turn(
+            db, user, message="I am vegetarian", bearer_token=tok, conversation_id=conv_id, mcp_url=mcp_url, llm=llm2
+        )
+    assert r2["tool_calls"][0]["is_error"] is True
+    assert r2["tool_calls"][0]["output"]["code"] == "DIET_VIOLATION"
+    assert r2["tool_calls"][0]["output"]["blocked_by"] == "agent_chat_guard"
+    assert r2["cart"]["item_count"] == 0
+
+    # 3. Jain friend -> chicken for me unsticks jain_only & veg_only, allowing D0002!
+    user_j, tok_j = _new_user_and_token(base_url, sf, diet="nonveg", allergens=[], city="Bengaluru")
+    httpx2.patch(f"{base_url}/api/profile", headers={"Authorization": f"Bearer {tok_j}"}, json={"budget": 300}, timeout=5.0)
+    llm_j1 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D0001", "quantity": 1}, "id": "j1"}]),
+            AIMessage(content="D0001 is not Jain."),
+        ]
+    )
+    with sf() as db:
+        rj1 = await run_genie_turn(db, user_j, message="something for my jain friend", bearer_token=tok_j, mcp_url=mcp_url, llm=llm_j1)
+    assert rj1["tool_calls"][0]["is_error"] is True  # backend rejects non-Jain D0001 because jain_only=True injected!
+    assert rj1["state"]["jain_only"] is True
+
+    llm_j2 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D0002", "quantity": 3}, "id": "j2"}]),
+            AIMessage(content="", tool_calls=[{"name": "preview_order", "args": {}, "id": "j3"}]),
+            AIMessage(content="Added 3x D0002 (₹858). Exceeds your default budget of ₹300."),
+        ]
+    )
+    with sf() as db:
+        rj2 = await run_genie_turn(
+            db, user_j, message="now chicken for me", bearer_token=tok_j, conversation_id=rj1["conversation_id"], mcp_url=mcp_url, llm=llm_j2
+        )
+    assert rj2["tool_calls"][0]["is_error"] is False
+    assert "jain_only" not in rj2["state"]
+    # Issue 4: preview_order MUST expose exceeds_profile_budget, profile_budget, profile_budget_warning
+    prev_out = rj2["tool_calls"][1]["output"]
+    assert prev_out["profile_budget"] == 300
+    assert prev_out["exceeds_profile_budget"] is True
+    assert "300" in (prev_out["profile_budget_warning"] or "")
+
+    # Issue 3: Natural confirmation "no problem, go ahead" succeeds in placing order!
+    conf_id = rj2["state"]["pending_confirmation_id"]
+    llm_j3 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "place_order", "args": {"confirmation_id": conf_id}, "id": "j4"}]),
+            AIMessage(content="Order placed!"),
+        ]
+    )
+    with sf() as db:
+        rj3 = await run_genie_turn(
+            db, user_j, message="no problem, go ahead", bearer_token=tok_j, conversation_id=rj1["conversation_id"], mcp_url=mcp_url, llm=llm_j3
+        )
+    assert rj3["state"]["last_order_id"] is not None
+    assert rj3["cart"]["items"] == []
+
+    # 4. Existing unsafe item in cart blocked from preview_order after chat-stated allergy
+    user_p, tok_p = _new_user_and_token(base_url, sf, diet="nonveg", allergens=[], city="Bengaluru")
+    httpx2.post(f"{base_url}/api/cart/items", headers={"Authorization": f"Bearer {tok_p}"}, json={"dish_id": "D0010", "quantity": 1}, timeout=5.0)
+    llm_p = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "preview_order", "args": {}, "id": "pp1"}]),
+            AIMessage(content="Cannot preview because D0010 contains peanuts."),
+        ]
+    )
+    with sf() as db:
+        rp = await run_genie_turn(db, user_p, message="actually I have a peanut allergy", bearer_token=tok_p, mcp_url=mcp_url, llm=llm_p)
+    assert rp["tool_calls"][0]["is_error"] is True
+    assert rp["tool_calls"][0]["output"]["code"] == "ALLERGEN_VIOLATION"
+    assert rp["tool_calls"][0]["output"]["blocked_by"] == "agent_chat_guard"
