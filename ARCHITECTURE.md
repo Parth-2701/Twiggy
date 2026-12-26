@@ -113,3 +113,8 @@ total          = sum(dish.price * quantity)               (delivery_fee = 0)
 - Decryption failures fail closed (`409 PERSONAL_KEY_DECRYPT_ERROR`) and never fall back silently to the shared key. Missing `USER_API_KEY_ENCRYPTION_KEY` disables personal-key storage (`503 ENCRYPTION_NOT_CONFIGURED`) without affecting shared-key usage.
 - Both `primary_llm` and `fallback_bound` receive the **exact same `effective_key`** via `build_default_llm(..., api_key=effective_key)`. Keys are never placed in JWT claims, profile responses, LangGraph state, MCP headers/tools, SSE events, or logs (and exception strings are scrubbed).
 - `GEMINI_API_KEY` and `USER_API_KEY_ENCRYPTION_KEY` are backend secrets only (`sync: false` in `render.yaml`) and must never use a `NEXT_PUBLIC_` prefix.
+
+### 11. Voice Ordering Bonus (Client-Only in `frontend/src/components/ChatPanel.tsx`)
+- Uses browser-native Web Speech API (`SpeechRecognition` / `webkitSpeechRecognition` with `en-IN` and `hi-IN`) for speech-to-text and `SpeechSynthesisUtterance` for text-to-speech.
+- Strictly an I/O adapter over the existing `ChatPanel` text input and `onDone` SSE callback: recognized speech populates the editable input field (never auto-submitted, never triggers `place_order`), and only completed non-error assistant replies (markdown stripped) are spoken aloud.
+- No audio is sent to the Twiggy backend (recognition may use the browser vendor's speech service), zero external packages are added, and unsupported browsers or missing voices fall back cleanly to text-only chat.
