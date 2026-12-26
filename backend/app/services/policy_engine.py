@@ -12,6 +12,15 @@ IST = ZoneInfo("Asia/Kolkata")
 
 SUPPORTED_DIETS = ("veg", "jain", "eggetarian", "nonveg")
 SUPPORTED_CITIES = ("Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune")
+SUPPORTED_ALLERGENS = (
+    "dairy",
+    "egg",
+    "gluten",
+    "peanut",
+    "shellfish",
+    "soy",
+    "tree_nut",
+)
 
 _CITY_ALIASES: dict[str, str] = {
     "bengaluru": "Bengaluru",
@@ -34,49 +43,97 @@ _CITY_ALIASES: dict[str, str] = {
     "pnq": "Pune",
 }
 
-_ALLERGEN_SYNONYMS: dict[str, str] = {
-    "peanut": "peanut",
-    "peanuts": "peanut",
-    "groundnut": "peanut",
-    "groundnuts": "peanut",
-    "dairy": "dairy",
-    "milk": "dairy",
-    "lactose": "dairy",
-    "cheese": "dairy",
-    "butter": "dairy",
-    "cream": "dairy",
-    "ghee": "dairy",
-    "paneer": "dairy",
-    "egg": "egg",
-    "eggs": "egg",
-    "gluten": "gluten",
-    "wheat": "gluten",
-    "shellfish": "shellfish",
-    "prawn": "shellfish",
-    "prawns": "shellfish",
-    "shrimp": "shellfish",
-    "crab": "shellfish",
-    "crustacean": "shellfish",
-    "crustaceans": "shellfish",
-    "soy": "soy",
-    "soya": "soy",
-    "soybean": "soy",
-    "soybeans": "soy",
-    "tree_nut": "tree_nut",
-    "tree nut": "tree_nut",
-    "tree nuts": "tree_nut",
-    "tree-nut": "tree_nut",
-    "tree-nuts": "tree_nut",
-    "treenut": "tree_nut",
-    "treenuts": "tree_nut",
-    "cashew": "tree_nut",
-    "cashews": "tree_nut",
-    "almond": "tree_nut",
-    "almonds": "tree_nut",
-    "walnut": "tree_nut",
-    "walnuts": "tree_nut",
-    "pistachio": "tree_nut",
-    "pistachios": "tree_nut",
+# Keys use lowercase single-spaced words with '_' and '-' normalized to spaces.
+# Values are tuples so broad terms like "nut"/"nuts" expand to both nut categories.
+_ALLERGEN_SYNONYMS: dict[str, tuple[str, ...]] = {
+    # Peanut
+    "peanut": ("peanut",),
+    "peanuts": ("peanut",),
+    "groundnut": ("peanut",),
+    "groundnuts": ("peanut",),
+    "peanut butter": ("peanut",),
+    # Tree nut
+    "tree nut": ("tree_nut",),
+    "tree nuts": ("tree_nut",),
+    "treenut": ("tree_nut",),
+    "treenuts": ("tree_nut",),
+    "cashew": ("tree_nut",),
+    "cashews": ("tree_nut",),
+    "almond": ("tree_nut",),
+    "almonds": ("tree_nut",),
+    "walnut": ("tree_nut",),
+    "walnuts": ("tree_nut",),
+    "pistachio": ("tree_nut",),
+    "pistachios": ("tree_nut",),
+    "hazelnut": ("tree_nut",),
+    "hazelnuts": ("tree_nut",),
+    "pecan": ("tree_nut",),
+    "pecans": ("tree_nut",),
+    # Ambiguous "nut(s)" safely expands to BOTH nut categories
+    "nut": ("peanut", "tree_nut"),
+    "nuts": ("peanut", "tree_nut"),
+    "mixed nut": ("peanut", "tree_nut"),
+    "mixed nuts": ("peanut", "tree_nut"),
+    "all nut": ("peanut", "tree_nut"),
+    "all nuts": ("peanut", "tree_nut"),
+    # Dairy
+    "dairy": ("dairy",),
+    "dairy product": ("dairy",),
+    "dairy products": ("dairy",),
+    "milk": ("dairy",),
+    "milk product": ("dairy",),
+    "milk products": ("dairy",),
+    "lactose": ("dairy",),
+    "cheese": ("dairy",),
+    "butter": ("dairy",),
+    "cream": ("dairy",),
+    "ghee": ("dairy",),
+    "paneer": ("dairy",),
+    "curd": ("dairy",),
+    "yogurt": ("dairy",),
+    "yoghurt": ("dairy",),
+    "whey": ("dairy",),
+    "casein": ("dairy",),
+    # Egg
+    "egg": ("egg",),
+    "eggs": ("egg",),
+    "egg white": ("egg",),
+    "egg whites": ("egg",),
+    "egg yolk": ("egg",),
+    "egg yolks": ("egg",),
+    # Gluten
+    "gluten": ("gluten",),
+    "wheat": ("gluten",),
+    "wheat flour": ("gluten",),
+    "maida": ("gluten",),
+    "barley": ("gluten",),
+    "rye": ("gluten",),
+    # Shellfish
+    "shellfish": ("shellfish",),
+    "shell fish": ("shellfish",),
+    "prawn": ("shellfish",),
+    "prawns": ("shellfish",),
+    "shrimp": ("shellfish",),
+    "crab": ("shellfish",),
+    "lobster": ("shellfish",),
+    "oyster": ("shellfish",),
+    "oysters": ("shellfish",),
+    "mussel": ("shellfish",),
+    "mussels": ("shellfish",),
+    "scallop": ("shellfish",),
+    "scallops": ("shellfish",),
+    "crustacean": ("shellfish",),
+    "crustaceans": ("shellfish",),
+    # Soy
+    "soy": ("soy",),
+    "soya": ("soy",),
+    "soybean": ("soy",),
+    "soybeans": ("soy",),
+    "soy sauce": ("soy",),
+    "soya sauce": ("soy",),
+    "tofu": ("soy",),
+    "edamame": ("soy",),
+    "miso": ("soy",),
 }
 
 _OPEN_HOURS_RE = re.compile(r"^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$")
@@ -134,17 +191,52 @@ def normalize_diet(diet: str) -> str:
     return canonical
 
 
-def normalize_allergens(allergens: Iterable[str]) -> list[str]:
+def normalize_allergens(allergens: Iterable[str], *, strict: bool = True) -> list[str]:
+    """Normalize allergens to the 7 supported categories.
+
+    When strict=True (default for signup/profile/eval token writes), reject unknown
+    words and typos with HTTP 422 so allergen protection never fails open silently.
+    When strict=False (for reading legacy DB rows), expand recognized aliases and
+    preserve unrecognized values without crashing read endpoints.
+    """
     result: list[str] = []
     seen: set[str] = set()
+    unknown: list[str] = []
     for raw in allergens:
-        key = " ".join(str(raw).strip().lower().split())
+        cleaned_raw = str(raw).strip()
+        if not cleaned_raw:
+            continue
+        key = " ".join(cleaned_raw.lower().replace("_", " ").replace("-", " ").split())
         if not key:
             continue
-        canonical = _ALLERGEN_SYNONYMS.get(key, key)
-        if canonical not in seen:
-            seen.add(canonical)
-            result.append(canonical)
+        mapped = _ALLERGEN_SYNONYMS.get(key)
+        if mapped is None:
+            if strict:
+                if cleaned_raw not in unknown:
+                    unknown.append(cleaned_raw)
+                continue
+            if key not in seen:
+                seen.add(key)
+                result.append(key)
+            continue
+        for canonical in mapped:
+            if canonical not in seen:
+                seen.add(canonical)
+                result.append(canonical)
+    if strict and unknown:
+        raise PolicyError(
+            code="UNSUPPORTED_ALLERGEN",
+            message=(
+                f"Unsupported allergen(s): {', '.join(unknown)}. "
+                f"Supported allergens: {', '.join(SUPPORTED_ALLERGENS)} "
+                "(common synonyms like 'nuts', 'milk', 'wheat', 'prawns', 'soya' are also accepted)."
+            ),
+            http_status=422,
+            details={
+                "unsupported_allergens": unknown,
+                "supported_allergens": list(SUPPORTED_ALLERGENS),
+            },
+        )
     return sorted(result)
 
 
@@ -162,8 +254,8 @@ def is_diet_allowed(dish: Dish, diet: str, jain_only: bool = False) -> bool:
 
 
 def get_allergen_violations(dish: Dish, user_allergens: Iterable[str]) -> list[str]:
-    forbidden = set(normalize_allergens(user_allergens))
-    detected = set(normalize_allergens(dish.allergens or []))
+    forbidden = set(normalize_allergens(user_allergens, strict=False))
+    detected = set(normalize_allergens(dish.allergens or [], strict=False))
     return sorted(forbidden.intersection(detected))
 
 

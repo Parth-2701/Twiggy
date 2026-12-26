@@ -280,6 +280,13 @@ class OrderItem(Base):
 
 class OrderStatusEvent(Base):
     __tablename__ = "order_status_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "order_id",
+            "new_status",
+            name="uq_order_status_events_order_status",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     order_id: Mapped[str] = mapped_column(

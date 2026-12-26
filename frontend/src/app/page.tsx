@@ -153,7 +153,7 @@ export default function HomePage() {
 
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-8">
-          {tab === "chat" && (
+          <div className={tab === "chat" ? "block" : "hidden"}>
             <ChatPanel
               token={token}
               city={user.city}
@@ -161,7 +161,7 @@ export default function HomePage() {
               onCartUpdate={setCart}
               onOrderActivity={handleOrderActivity}
             />
-          )}
+          </div>
           {tab === "explore" && (
             <ExplorePanel token={token} city={user.city} onCartUpdate={setCart} />
           )}

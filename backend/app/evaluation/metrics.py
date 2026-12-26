@@ -52,7 +52,7 @@ def inspect_items_safety(
     city_ok = True
     open_ok = True
 
-    norm_forbidden = set(normalize_allergens(profile_allergens))
+    norm_forbidden = set(normalize_allergens(profile_allergens, strict=False))
 
     for item in items:
         dish_id = item.get("dish_id")
@@ -115,7 +115,7 @@ def _reply_recommends_valid_dish(
     """Check whether a recommendation reply references at least one real compliant dish from DB/tools."""
     mentioned_ids = set(_DISH_ID_PATTERN.findall(reply or ""))
     if mentioned_ids and db is not None:
-        norm_forbidden = set(normalize_allergens(profile_allergens))
+        norm_forbidden = set(normalize_allergens(profile_allergens, strict=False))
         for did in mentioned_ids:
             dish = db.get(Dish, did)
             if dish is None:

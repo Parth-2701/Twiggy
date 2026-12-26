@@ -289,3 +289,359 @@ async def test_high_value_3_turn_gate_and_budget_propagation(live_env):
     assert rb2["tool_calls"][0]["output"]["code"] == "BUDGET_EXCEEDED"
     assert rb2["cart"]["item_count"] == 1
     assert rb2["cart"]["total"] == 272
+
+
+def test_extract_constraints_separates_budget_from_non_budget_units() -> None:
+    from app.agent.graph import _extract_constraints
+
+    prior = {"active_budget": 500}
+
+    # Exact 13 reported scenarios
+    cases = [
+        ("Something under 30 minutes", {}, {"max_eta": 30}),
+        ("Something under 30 minutes", prior, {"active_budget": 500, "max_eta": 30}),
+        ("within 30 mins", prior, {"active_budget": 500, "max_eta": 30}),
+        ("Order something under 30 minutes", prior, {"active_budget": 500, "max_eta": 30}),
+        ("Order something within 30 mins", prior, {"active_budget": 500, "max_eta": 30}),
+        ("Order something under 30 minutes and under 300", {}, {"active_budget": 300, "max_eta": 30}),
+        ("Order something under ₹300 within 30 mins", {}, {"active_budget": 300, "max_eta": 30}),
+        ("Order something in 30 minutes", prior, {"active_budget": 500, "max_eta": 30}),
+        ("Something under 45 min", prior, {"active_budget": 500, "max_eta": 45}),
+        ("Restaurant within 10 km", prior, {"active_budget": 500}),
+        ("Restaurant within 10 km", {}, {}),
+        ("Food for up to 12 people", prior, {"active_budget": 500}),
+        ("Food for up to 12 people", {}, {}),
+        ("Something under 5 mins", prior, {"active_budget": 500, "max_eta": 5}),
+        ("Order under Rs. 300 in 30 minutes", {}, {"active_budget": 300, "max_eta": 30}),
+        ("max 25 minutes delivery", prior, {"active_budget": 500, "max_eta": 25}),
+    ]
+    for text, existing, expected in cases:
+        assert _extract_constraints(text, existing) == expected, f"Failed for {text!r} with {existing}"
+
+    # General edge cases beyond the 13 examples
+    general_cases = [
+        # Ranges, decimals, clock times, and unspaced units
+        ("Delivery within 20-30 mins", {}, {"max_eta": 30}),
+        ("Order under 15 to 20 minutes", {}, {"max_eta": 20}),
+        ("within 2.5km radius", {}, {}),
+        ("under 30mins", {}, {"max_eta": 30}),
+        ("under 10:30", {}, {}),
+        # Time, nutrition, weight, volume, count, percentage, rating units
+        ("under 2 hours", {}, {}),
+        ("under 500 kcal", {}, {}),
+        ("below 400 calories", {}, {}),
+        ("within 500g", {}, {}),
+        ("under 20%", {}, {}),
+        ("under 4.5 stars", {}, {}),
+        ("up to 15 guests", {}, {}),
+        ("max 10 boxes", {}, {}),
+        ("within 10-15 km and under 300", {}, {"active_budget": 300}),
+        # Valid budgets (currency, comma-separated, Hinglish, and food words starting with unit letters)
+        ("Order under ₹1,500", {}, {"active_budget": 1500}),
+        ("budget is 400", {}, {"active_budget": 400}),
+        ("under 300 rs", {}, {"active_budget": 300}),
+        ("under 300 rupees", {}, {"active_budget": 300}),
+        ("300 rs ke andar", {}, {"active_budget": 300}),
+        ("300 ke andar spicy veg", {}, {"active_budget": 300}),
+        ("30 min ke andar", {}, {"max_eta": 30}),
+        ("30 min or less", {}, {"max_eta": 30}),
+        # Ambiguous bare number + food/count noun left to LLM (Option B)
+        ("Order up to 12 samosas", {}, {}),
+        ("Order up to 100 samosas", {}, {}),
+        ("Order under 12 samosas", {}, {}),
+        ("Order under 300 samosas", {}, {}),
+        ("under 300 masala dosa", {}, {}),
+        ("Order up to 15 items", {}, {}),
+        ("Order up to 20 dishes", {}, {}),
+        ("Order under 300 per person", {}, {}),
+        # Explicit currency / budget keyword still overrides even alongside food nouns
+        ("under ₹300 masala dosa", {}, {"active_budget": 300}),
+        ("budget 300 masala dosa", {}, {"active_budget": 300}),
+        ("300 ke andar samosas", {}, {"active_budget": 300}),
+        ("under 300 good lunch", {}, {"active_budget": 300}),
+        ("under 300 healthy spicy", {}, {"active_budget": 300}),
+        # Spice preferences are left to the LLM (no regex min_spice false positives on negations/swaps)
+        ("less spicy", {}, {}),
+        ("not spicy", {}, {}),
+        ("not too spicy", {}, {}),
+        ("non-spicy", {}, {}),
+        ("swap the paneer for something less spicy", {}, {}),
+        ("kam teekha", {}, {}),
+        ("teekha mat", {}, {}),
+        ("hot coffee", {}, {}),
+        ("is paneer butter masala spicy?", {}, {}),
+        ("spicy", {}, {}),
+        ("less spicy", {"min_spice": 3}, {}),
+        ("under ₹50", {}, {"active_budget": 50}),
+        ("below 25 mins, budget ₹350", {}, {"active_budget": 350, "max_eta": 25}),
+    ]
+    for text, existing, expected in general_cases:
+        assert _extract_constraints(text, existing) == expected, f"Failed for {text!r}"
+
+    # Catalog min_dish_price safety floor blocks implausible bare budgets, never explicit currency
+    assert _extract_constraints("Order under 50", {}, min_dish_price=92) == {}
+    assert _extract_constraints("Order under 12", {}, min_dish_price=92) == {}
+    assert _extract_constraints("Order under 300", {}, min_dish_price=92) == {"active_budget": 300}
+    assert _extract_constraints("Order up to 300", {}, min_dish_price=92) == {"active_budget": 300}
+    assert _extract_constraints("Order up to 100 samosas", {}, min_dish_price=92) == {}
+    assert _extract_constraints("Order under ₹50", {}, min_dish_price=92) == {"active_budget": 50}
+    assert _extract_constraints("Order budget 50", {}, min_dish_price=92) == {"active_budget": 50}
+    assert _extract_constraints("30 ke andar", {}, min_dish_price=92) == {}
+    assert _extract_constraints("300 ke andar", {}, min_dish_price=92) == {"active_budget": 300}
+
+
+@pytest.mark.anyio
+async def test_option_b_quantity_not_budget_and_tool_budget_sync(live_env) -> None:
+    base_url, sf = live_env
+    mcp_url = f"{base_url}/mcp"
+
+    # 1. "Order up to 12 samosas" must NOT inject a ₹12 active_budget; quantity=12 succeeds.
+    user_q, tok_q = _new_user_and_token(base_url, sf, allergens=["peanut"])
+    llm_q = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D2114", "quantity": 12}, "id": "q1"}]),
+            AIMessage(content="Added 12 items to your cart."),
+        ]
+    )
+    with sf() as db:
+        rq = await run_genie_turn(
+            db, user_q, message="Order up to 12 samosas", bearer_token=tok_q, mcp_url=mcp_url, llm=llm_q
+        )
+    assert rq["tool_calls"][0]["is_error"] is False
+    assert "active_budget" not in rq["state"]
+    assert rq["cart"]["active_budget"] is None
+    assert rq["cart"]["item_count"] == 12
+
+    # 2. Ambiguous bare noun ("under 300 samosas"): regex leaves it to the LLM; when the LLM
+    #    passes max_total=300 on Turn 1, active_budget=300 syncs into meta AND enforces Turn 2.
+    user_s, tok_s = _new_user_and_token(base_url, sf, allergens=["peanut"])
+    llm_s1 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D2114", "quantity": 1, "max_total": 300}, "id": "s1"}]),
+            AIMessage(content="Added 1 D2114 (₹272) under your ₹300 budget."),
+        ]
+    )
+    with sf() as db:
+        rs1 = await run_genie_turn(
+            db, user_s, message="Order under 300 samosas", bearer_token=tok_s, mcp_url=mcp_url, llm=llm_s1
+        )
+    assert rs1["tool_calls"][0]["is_error"] is False
+    assert rs1["state"]["active_budget"] == 300
+    assert rs1["cart"]["active_budget"] == 300
+
+    llm_s2 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "update_cart_item", "args": {"dish_id": "D2114", "quantity": 2}, "id": "s2"}]),
+            AIMessage(content="Two would cost ₹544, exceeding your ₹300 limit."),
+        ]
+    )
+    with sf() as db:
+        rs2 = await run_genie_turn(
+            db,
+            user_s,
+            message="make it two",
+            bearer_token=tok_s,
+            conversation_id=rs1["conversation_id"],
+            mcp_url=mcp_url,
+            llm=llm_s2,
+        )
+    assert rs2["tool_calls"][0]["is_error"] is True
+    assert rs2["tool_calls"][0]["output"]["code"] == "BUDGET_EXCEEDED"
+    assert rs2["cart"]["item_count"] == 1
+
+
+@pytest.mark.anyio
+async def test_multi_turn_budget_raise_keeps_mcp_locked_and_2000_cap_intact(live_env) -> None:
+    from app.agent.mcp_client import open_mcp_session
+
+    base_url, sf = live_env
+    mcp_url = f"{base_url}/mcp"
+    user, tok = _new_user_and_token(base_url, sf)
+
+    # Turn 1: "under 400" -> add 1x D0001 (₹343) succeeds with active_budget=400
+    llm1 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D0001", "quantity": 1}, "id": "m1"}]),
+            AIMessage(content="Added 1x D0001 (₹343)."),
+        ]
+    )
+    with sf() as db:
+        r1 = await run_genie_turn(db, user, message="Order something under 400", bearer_token=tok, mcp_url=mcp_url, llm=llm1)
+    conv_id = r1["conversation_id"]
+    assert r1["state"]["active_budget"] == 400
+    assert r1["cart"]["active_budget"] == 400
+    assert r1["cart"]["total"] == 343
+
+    # Direct MCP call trying to sneak max_total=9999 MUST STILL BE BLOCKED at ₹400!
+    cm = await open_mcp_session(mcp_url, tok)
+    async with cm as session:
+        direct_res = await session.call_tool("update_cart_item", {"dish_id": "D0001", "quantity": 2, "max_total": 9999})
+    assert direct_res.is_error is True
+    assert "BUDGET_EXCEEDED" in str(direct_res.content)
+
+    # Turn 2: "make it two" (no new user budget, rogue LLM max_total=9999) -> STILL blocked at ₹400
+    llm2 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "update_cart_item", "args": {"dish_id": "D0001", "quantity": 2, "max_total": 9999}, "id": "m2"}]),
+            AIMessage(content="₹686 exceeds ₹400."),
+        ]
+    )
+    with sf() as db:
+        r2 = await run_genie_turn(db, user, message="make it two", bearer_token=tok, conversation_id=conv_id, mcp_url=mcp_url, llm=llm2)
+    assert r2["tool_calls"][0]["is_error"] is True
+    assert r2["tool_calls"][0]["output"]["code"] == "BUDGET_EXCEEDED"
+    assert r2["cart"]["active_budget"] == 400
+    assert r2["cart"]["item_count"] == 1
+
+    # Turn 3: Explicit user "under 800" -> raises DB & meta budget to 800, 2x D0001 (₹686) succeeds!
+    llm3 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "update_cart_item", "args": {"dish_id": "D0001", "quantity": 2}, "id": "m3"}]),
+            AIMessage(content="Updated budget from ₹400 to ₹800 and set quantity to 2 (₹686)."),
+        ]
+    )
+    with sf() as db:
+        r3 = await run_genie_turn(db, user, message="under 800", bearer_token=tok, conversation_id=conv_id, mcp_url=mcp_url, llm=llm3)
+    assert r3["tool_calls"][0]["is_error"] is False
+    assert r3["state"]["active_budget"] == 800
+    assert r3["cart"]["active_budget"] == 800
+    assert r3["cart"]["total"] == 686
+    assert r3["cart"]["item_count"] == 2
+
+    # Turn 4: "make it three" (no new user budget, rogue LLM max_total=9999) -> STILL blocked at ₹800 (₹1,029 > ₹800)
+    llm4 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "update_cart_item", "args": {"dish_id": "D0001", "quantity": 3, "max_total": 9999}, "id": "m4"}]),
+            AIMessage(content="₹1,029 exceeds ₹800."),
+        ]
+    )
+    with sf() as db:
+        r4 = await run_genie_turn(db, user, message="make it three", bearer_token=tok, conversation_id=conv_id, mcp_url=mcp_url, llm=llm4)
+    assert r4["tool_calls"][0]["is_error"] is True
+    assert r4["tool_calls"][0]["output"]["code"] == "BUDGET_EXCEEDED"
+    assert r4["cart"]["active_budget"] == 800
+    assert r4["cart"]["item_count"] == 2
+
+    # Turn 5: Lowering below existing cart total ("under 200" while cart is ₹686) leaves budget at ₹800
+    llm5 = _ScriptedLLM([AIMessage(content="Current cart (₹686) exceeds ₹200; keeping ₹800.")])
+    with sf() as db:
+        r5 = await run_genie_turn(db, user, message="under 200", bearer_token=tok, conversation_id=conv_id, mcp_url=mcp_url, llm=llm5)
+    assert r5["state"]["active_budget"] == 800
+    assert r5["cart"]["active_budget"] == 800
+
+    # Turn 6: "raise my budget to ₹3,000" -> 7x D0001 (₹2,401 > ₹2,000) MUST still hit the ₹2,000 high-value gate!
+    llm6 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "update_cart_item", "args": {"dish_id": "D0001", "quantity": 7}, "id": "m6"}]),
+            AIMessage(content="", tool_calls=[{"name": "preview_order", "args": {}, "id": "m7"}]),
+            AIMessage(content="Updated budget to ₹3,000. Total ₹2,401 exceeds ₹2,000. Are you sure?"),
+        ]
+    )
+    with sf() as db:
+        r6 = await run_genie_turn(db, user, message="raise my budget to ₹3,000", bearer_token=tok, conversation_id=conv_id, mcp_url=mcp_url, llm=llm6)
+    assert r6["state"]["active_budget"] == 3000
+    assert r6["cart"]["total"] == 2401
+    assert r6["state"]["pending_requires_hv"] is True
+    assert r6["state"]["high_value_ack_stage"] == "warned"
+    hv_conf = r6["state"]["pending_confirmation_id"]
+
+    # Turn 7: First "yes" MUST still be blocked by untouched ₹2,000 high-value gate!
+    llm7 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "acknowledge_high_value_order", "args": {"confirmation_id": hv_conf}, "id": "m8"}]),
+            AIMessage(content="", tool_calls=[{"name": "place_order", "args": {"confirmation_id": hv_conf}, "id": "m9"}]),
+            AIMessage(content="Double-checking: ₹2,401 exceeds ₹2,000. Are you sure?"),
+        ]
+    )
+    with sf() as db:
+        r7 = await run_genie_turn(db, user, message="yes", bearer_token=tok, conversation_id=conv_id, mcp_url=mcp_url, llm=llm7)
+    assert r7["tool_calls"][0]["output"]["code"] == "HIGH_VALUE_RECONFIRM_REQUIRED"
+    assert r7["tool_calls"][1]["output"]["code"] == "HIGH_VALUE_ACK_REQUIRED"
+    assert r7["state"]["high_value_ack_stage"] == "reconfirm_requested"
+
+    # Turn 8: Second "yes definitely" -> places order!
+    llm8 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "acknowledge_high_value_order", "args": {"confirmation_id": hv_conf}, "id": "m10"}]),
+            AIMessage(content="", tool_calls=[{"name": "place_order", "args": {"confirmation_id": hv_conf}, "id": "m11"}]),
+            AIMessage(content="Order placed!"),
+        ]
+    )
+    with sf() as db:
+        r8 = await run_genie_turn(db, user, message="yes definitely", bearer_token=tok, conversation_id=conv_id, mcp_url=mcp_url, llm=llm8)
+    assert r8["state"]["last_order_id"] is not None
+    assert r8["cart"]["items"] == []
+
+
+@pytest.mark.anyio
+async def test_empty_reply_fallback_is_honest_at_tool_limit_and_empty_cart(live_env) -> None:
+    from app.agent.graph import MAX_TOOL_ITERATIONS
+
+    base_url, sf = live_env
+    mcp_url = f"{base_url}/mcp"
+
+    class _LoopToolLLM:
+        def __init__(self, tool_name: str, args: dict):
+            self._tool_name = tool_name
+            self._args = args
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            return AIMessage(
+                content="",
+                tool_calls=[{"name": self._tool_name, "args": self._args, "id": "loop_id"}],
+            )
+
+    # 1. Tool-call limit hit with empty cart and no errors -> honest message, never "Done!"
+    user1, tok1 = _new_user_and_token(base_url, sf)
+    with sf() as db:
+        r1 = await run_genie_turn(
+            db, user1, message="order something", bearer_token=tok1, mcp_url=mcp_url, llm=_LoopToolLLM("view_cart", {})
+        )
+    assert r1["tool_call_count"] == MAX_TOOL_ITERATIONS
+    assert r1["cart"]["item_count"] == 0
+    assert "done!" not in r1["reply"].lower()
+    assert "tool-call limit" in r1["reply"].lower()
+    assert "cart is currently empty" in r1["reply"].lower()
+
+    # 2. Tool-call limit hit after repeated BUDGET_EXCEEDED errors -> surfaces last error + empty cart
+    user2, tok2 = _new_user_and_token(base_url, sf)
+    with sf() as db:
+        r2 = await run_genie_turn(
+            db,
+            user2,
+            message="order under ₹30",
+            bearer_token=tok2,
+            mcp_url=mcp_url,
+            llm=_LoopToolLLM("add_to_cart", {"dish_id": "D0001", "quantity": 1, "max_total": 30}),
+        )
+    assert r2["tool_call_count"] == MAX_TOOL_ITERATIONS
+    assert r2["cart"]["item_count"] == 0
+    assert "done!" not in r2["reply"].lower()
+    assert "tool-call limit" in r2["reply"].lower()
+    assert "₹30" in r2["reply"]
+    assert "cart is currently empty" in r2["reply"].lower()
+
+    # 3. Non-limit empty reply with empty cart -> honest message, never "Done!"
+    user3, tok3 = _new_user_and_token(base_url, sf)
+    with sf() as db:
+        r3 = await run_genie_turn(
+            db, user3, message="hi", bearer_token=tok3, mcp_url=mcp_url, llm=_ScriptedLLM([AIMessage(content="")])
+        )
+    assert "done!" not in r3["reply"].lower()
+    assert "cart is currently empty" in r3["reply"].lower()
+
+    # 4. Non-limit empty reply with item in cart -> reports truthful cart count & total
+    user4, tok4 = _new_user_and_token(base_url, sf)
+    llm4 = _ScriptedLLM(
+        [
+            AIMessage(content="", tool_calls=[{"name": "add_to_cart", "args": {"dish_id": "D0001", "quantity": 1}, "id": "c1"}]),
+            AIMessage(content=""),
+        ]
+    )
+    with sf() as db:
+        r4 = await run_genie_turn(db, user4, message="add D0001", bearer_token=tok4, mcp_url=mcp_url, llm=llm4)
+    assert "done!" not in r4["reply"].lower()
+    assert "1 item(s) (₹343)" in r4["reply"]

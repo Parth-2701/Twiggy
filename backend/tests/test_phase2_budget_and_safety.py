@@ -282,3 +282,94 @@ async def test_mcp_active_budget_and_all_8_injections_safety(tmp_path: Path):
         mcp_auth_mod.SessionLocal = orig_auth
         mcp_server_mod.SessionLocal = orig_srv
         eng.dispose()
+
+
+def test_allergen_fail_closed_nut_expansion_and_synonyms(rest_env):
+    from app.database.models import Dish, User
+    from app.services.policy_engine import get_allergen_violations, normalize_allergens
+
+    client, session_factory = rest_env
+
+    # 1. "nut", "nuts", "mixed nuts" expand to BOTH peanut and tree_nut
+    for term in ("nut", "nuts", "mixed nuts", "all nuts"):
+        assert normalize_allergens([term]) == ["peanut", "tree_nut"]
+        hdrs = _eval_headers(client, "nonveg", [term], "Bengaluru")
+        prof = client.get("/api/profile", headers=hdrs).json()
+        assert prof["allergens"] == ["peanut", "tree_nut"]
+
+        # Blocks peanut dish (D0010) AND tree_nut dish (D0003)
+        r_peanut = client.post("/api/cart/items", headers=hdrs, json={"dish_id": "D0010", "quantity": 1})
+        assert r_peanut.status_code == 409
+        assert r_peanut.json()["error"]["code"] == "ALLERGEN_VIOLATION"
+
+        r_tree = client.post("/api/cart/items", headers=hdrs, json={"dish_id": "D0003", "quantity": 1})
+        assert r_tree.status_code == 409
+        assert r_tree.json()["error"]["code"] == "ALLERGEN_VIOLATION"
+
+    # 2. Expanded synonyms & underscore/hyphen normalization across all categories
+    synonym_cases = [
+        ("peanut_butter", "Bengaluru", "D0010"),
+        ("hazelnut", "Bengaluru", "D0003"),
+        ("curd", "Bengaluru", "D0151"),
+        ("milk_products", "Bengaluru", "D0151"),
+        ("barley", "Bengaluru", "D0003"),
+        ("wheat-flour", "Bengaluru", "D0003"),
+        ("lobster", "Delhi", "D0353"),
+        ("shell_fish", "Delhi", "D0353"),
+        ("egg_white", "Bengaluru", "D0159"),
+        ("soya-sauce", "Bengaluru", "D0451"),
+        ("tofu", "Bengaluru", "D0451"),
+    ]
+    for alg, city, dish_id in synonym_cases:
+        hdrs = _eval_headers(client, "nonveg", [alg], city)
+        resp = client.post("/api/cart/items", headers=hdrs, json={"dish_id": dish_id, "quantity": 1})
+        assert resp.status_code == 409, f"{alg} failed to block {dish_id}"
+        assert resp.json()["error"]["code"] == "ALLERGEN_VIOLATION"
+
+    # 3. Unknown words, typos, and invalid categories FAIL CLOSED with 422 UNSUPPORTED_ALLERGEN
+    invalid_inputs = [
+        ["sesame"],
+        ["dairly"],
+        ["glutan"],
+        ["dairy_free"],
+        ["eggetarian"],
+        ["seafood"],
+        ["dairy", "sesame"],
+    ]
+    for bad in invalid_inputs:
+        r_eval = client.post("/api/eval/token", json={"diet": "veg", "allergens": bad, "city": "Bengaluru"})
+        assert r_eval.status_code == 422, f"Expected 422 for eval token allergens={bad}"
+        assert r_eval.json()["error"]["code"] == "UNSUPPORTED_ALLERGEN"
+
+        r_signup = client.post(
+            "/api/auth/signup",
+            json={
+                "email": f"bad_{abs(hash(tuple(bad)))}@test.local",
+                "password": "Password123!",
+                "name": "Bad Alg",
+                "diet": "veg",
+                "allergens": bad,
+                "city": "Bengaluru",
+                "delivery_address": {"address": "12 MG Road, Bengaluru"},
+            },
+        )
+        assert r_signup.status_code == 422
+        assert r_signup.json()["error"]["code"] == "UNSUPPORTED_ALLERGEN"
+
+    ok_hdrs = _eval_headers(client, "veg", [], "Bengaluru")
+    r_patch = client.patch("/api/profile", headers=ok_hdrs, json={"allergens": ["dairy", "dairly"]})
+    assert r_patch.status_code == 422
+    assert r_patch.json()["error"]["code"] == "UNSUPPORTED_ALLERGEN"
+    assert client.get("/api/profile", headers=ok_hdrs).json()["allergens"] == []
+
+    # 4. Empty/whitespace inputs still accepted as []
+    empty_hdrs = _eval_headers(client, "veg", ["  ", ""], "Bengaluru")
+    assert client.get("/api/profile", headers=empty_hdrs).json()["allergens"] == []
+
+    # 5. Legacy DB rows with "nuts" or "sesame" don't crash reads (strict=False)
+    with session_factory() as db:
+        d_peanut = db.get(Dish, "D0010")
+        d_tree = db.get(Dish, "D0003")
+        assert "peanut" in get_allergen_violations(d_peanut, ["nuts", "sesame"])
+        assert "tree_nut" in get_allergen_violations(d_tree, ["nuts", "sesame"])
+        assert get_allergen_violations(d_peanut, ["sesame"]) == []

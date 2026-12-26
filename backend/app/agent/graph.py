@@ -18,15 +18,17 @@ from langchain_core.messages import (
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.agent.mcp_client import build_langchain_tools_from_mcp, open_mcp_session
 from app.agent.prompts import build_system_prompt
 from app.api.deps import serialize_user_profile
 from app.config import settings
-from app.database.models import AgentEvent, Conversation, User
+from app.database.models import AgentEvent, Conversation, Dish, User
 from app.security import ensure_utc, utcnow
 from app.services import cart_service
+from app.services.policy_engine import PolicyError
 
 MAX_TOOL_ITERATIONS = 8
 MAX_HISTORY_MESSAGES = 24
@@ -113,12 +115,87 @@ _EXACT_AFFIRMATIVES = {
     "okay go ahead",
 }
 
-_BUDGET_PATTERNS = (
-    re.compile(r"\b(?:under|below|max(?:imum)?|within|at\s+most|upto|up\s+to|budget(?:\s+of)?)\s*(?:rs\.?|inr|₹)?\s*(\d{2,5})\b", re.IGNORECASE),
-    re.compile(r"(?:rs\.?|inr|₹)\s*(\d{2,5})\s*(?:ke\s+andar|max|maximum|or\s+less)\b", re.IGNORECASE),
+_NON_BUDGET_UNIT_WORDS = (
+    # Time
+    "min|mins|minute|minutes|hr|hrs|hour|hours|h|sec|secs|second|seconds|s|"
+    "day|days|week|weeks|wk|wks|month|months|mo|year|years|yr|yrs|"
+    # Distance / location
+    "km|kms|kilometer|kilometers|kilometre|kilometres|m|meter|meters|metre|metres|"
+    "cm|mm|mile|miles|mi|yard|yards|yd|yds|foot|feet|ft|block|blocks|stop|stops|street|streets|"
+    # People / headcount
+    "people|persons?|pax|guests?|members?|friends?|folks|adults?|kids?|children|"
+    "students?|employees?|workers?|coworkers?|colleagues?|teammates?|headcount|"
+    # Counts / servings / packaging
+    "plates?|items?|dishes?|pieces?|pcs|servings?|portions?|boxes?|orders?|"
+    "packs?|packets?|cups?|bowls?|glasses?|bottles?|cans?|trays?|tables?|seats?|"
+    "units?|qty|quantities|combos?|times?|x|"
+    # Nutrition / weight / volume
+    "cal|cals|kcal|calorie|calories|carb|carbs|protein|fat|sodium|sugar|"
+    "g|gm|gms|gram|grams|kg|kgs|mg|ml|l|liter|liters|litre|litres|oz|lb|lbs|"
+    # Ratings / spice / misc scales
+    "star|stars|rating|ratings|review|reviews|vote|votes|spice|level|levels|"
+    "degree|degrees|percent|pct"
 )
-_ETA_PATTERN = re.compile(r"\b(?:in|under|within|max(?:imum)?)\s*(\d{1,3})\s*(?:min|mins|minute|minutes)\b", re.IGNORECASE)
-_SPICE_HIGH_PATTERN = re.compile(r"\b(?:spicy|teekha|hot|fiery)\b", re.IGNORECASE)
+_RANGE_COMPARATOR = (
+    r"(?:under|below|max(?:imum)?|within|at\s+most|upto|up\s+to|"
+    r"less\s+than|not?\s+more\s+than)"
+)
+_BUDGET_COMPARATOR = rf"(?:{_RANGE_COMPARATOR}|budget(?:\s*(?:is|of|to|:|-))?)"
+_CURRENCY_PREFIX = r"(?:rs\.?|inr|₹)"
+_CURRENCY_SUFFIX = r"(?:rs\.?|inr|rupees?|bucks|₹|\/-)"
+_AMOUNT_CURRENCY = r"(\d{1,3}(?:,\d{3})+|\d{1,6})"
+_AMOUNT_BARE = r"(\d{1,3}(?:,\d{3})+|\d{2,5})"
+_NON_BUDGET_SUFFIX = (
+    rf"(?!\d|[:.,]\d|"
+    rf"(?:\s*(?:-|–|—|to)\s*\d+)?\s*(?:%|°|(?:{_NON_BUDGET_UNIT_WORDS})\b))"
+)
+# Safe continuations after a bare comparator number (e.g. "under 300", "under 300, spicy",
+# "under 300 for lunch", "under 300 in 30 mins"). Intentionally excludes arbitrary food/count
+# nouns like "samosas", "biryani", "dosas", "people", "km", "mins" so the LLM resolves those.
+_BARE_BUDGET_FOLLOW = (
+    r"(?:"
+    r"$|[,.;!?)\]\"'/](?!\d)|"
+    r"\s+(?:and|or|but|that|which|who|where|when|while|in|for|from|with|without|"
+    r"near|at|to|by|on|of|only|please|pls|plz|total|max|maximum|approx|approximately|"
+    r"around|delivered|delivery|deliver|arriving|arrives|arrive|ready|"
+    r"veg|vegetarian|nonveg|non-veg|jain|egg|eggetarian|"
+    r"spicy|teekha|mild|sweet|savory|savoury|hot|cold|healthy|light|heavy|"
+    r"fast|quick|tasty|good|nice|great|best|option|options|"
+    r"something|anything|food|lunch|dinner|breakfast|brunch|"
+    r"ka|ki|ke|mein|me|tak|wala|wali|wale)\b"
+    r")"
+)
+
+_BUDGET_EXPLICIT_PATTERNS = (
+    # e.g. "under ₹300", "budget of Rs. 500", "max INR 1,200"
+    re.compile(rf"\b{_BUDGET_COMPARATOR}\s*{_CURRENCY_PREFIX}\s*{_AMOUNT_CURRENCY}(?!\d|[:.,]\d)", re.IGNORECASE),
+    # e.g. "under 300 rs", "within 500 rupees", "up to 250/-"
+    re.compile(rf"\b{_BUDGET_COMPARATOR}\s*{_AMOUNT_CURRENCY}\s*{_CURRENCY_SUFFIX}(?![a-zA-Z0-9])", re.IGNORECASE),
+    # e.g. "₹300 ke andar", "Rs. 300 max", "₹500 or less"
+    re.compile(rf"{_CURRENCY_PREFIX}\s*{_AMOUNT_CURRENCY}\s*(?:ke\s+andar|max(?:imum)?|or\s+less|only)\b", re.IGNORECASE),
+    # e.g. "300 rs ke andar", "500 rupees max", "250/- or less"
+    re.compile(rf"\b{_AMOUNT_CURRENCY}\s*{_CURRENCY_SUFFIX}\s*(?:ke\s+andar|max(?:imum)?|or\s+less|only)\b", re.IGNORECASE),
+    # e.g. "budget 300", "budget is 400", "budget to 800", "budget of 500" (still rejects units like "budget 30 mins")
+    re.compile(rf"\bbudget(?:\s*(?:is|of|to|:|-))?\s*{_AMOUNT_CURRENCY}{_NON_BUDGET_SUFFIX}", re.IGNORECASE),
+)
+_BUDGET_HINGLISH_PATTERNS = (
+    # e.g. "300 ke andar spicy veg" (rejects "30 min ke andar")
+    re.compile(rf"\b{_AMOUNT_BARE}{_NON_BUDGET_SUFFIX}\s*(?:ke\s+andar)\b", re.IGNORECASE),
+)
+_BUDGET_BARE_PATTERNS = (
+    # e.g. "under 300", "within 250 please", "under 300 in 30 mins" (skips "up to 12 samosas", "under 300 samosas")
+    re.compile(rf"\b{_RANGE_COMPARATOR}\s*{_AMOUNT_BARE}{_NON_BUDGET_SUFFIX}(?={_BARE_BUDGET_FOLLOW})", re.IGNORECASE),
+    # e.g. "300 or less" (rejects "30 min or less", "30 samosas or less")
+    re.compile(rf"\b{_AMOUNT_BARE}{_NON_BUDGET_SUFFIX}\s+or\s+less\b", re.IGNORECASE),
+)
+_ETA_PATTERN = re.compile(
+    r"\b(?:"
+    r"(?:in|under|below|within|max(?:imum)?|at\s+most|upto|up\s+to|less\s+than|not?\s+more\s+than|eta(?:\s*(?:is|of|under|within|:|-))?)"
+    r"\s*(?:\d{1,3}\s*(?:-|–|—|to)\s*)?(\d{1,3})\s*(?:min|mins|minute|minutes)"
+    r"|(?:\d{1,3}\s*(?:-|–|—|to)\s*)?(\d{1,3})\s*(?:min|mins|minute|minutes)\s+(?:ke\s+andar|or\s+less|max(?:imum)?)"
+    r")\b",
+    re.IGNORECASE,
+)
 _JAIN_PATTERN = re.compile(r"\bjain\b", re.IGNORECASE)
 
 
@@ -153,26 +230,121 @@ def classify_user_reply(text: str) -> str:
     return "ambiguous"
 
 
-def _extract_constraints(text: str, existing_meta: dict[str, Any]) -> dict[str, Any]:
-    """Extract and preserve explicit request constraints across multi-turn edits."""
+def _parse_positive_int(raw: str) -> int | None:
+    try:
+        val = int(raw.replace(",", ""))
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _get_min_dish_price(db: Session) -> int | None:
+    """Fetch the lowest live dish price from the catalog (no hardcoded magic floor)."""
+    val = db.scalar(select(func.min(Dish.price)))
+    return int(val) if val is not None else None
+
+
+def _extract_constraints(
+    text: str,
+    existing_meta: dict[str, Any],
+    *,
+    min_dish_price: int | None = None,
+) -> dict[str, Any]:
+    """Extract only high-confidence request constraints and preserve them across turns.
+
+    Tier 1: Explicit currency (₹/Rs./INR/rupees) or explicit 'budget' keyword — always honored.
+    Tier 2: Hinglish '<N> ke andar' without a non-budget unit — honored when >= min_dish_price.
+    Tier 3: Bare comparator ('under 300', 'within 250 please') followed by a non-count boundary
+            — honored when >= min_dish_price. Ambiguous bare noun phrases ('up to 12 samosas',
+            'under 300 samosas') are intentionally left to the LLM tool call.
+    """
     updated = dict(existing_meta)
-    for pat in _BUDGET_PATTERNS:
-        m = pat.search(text or "")
-        if m:
-            val = int(m.group(1))
-            if val > 0:
-                updated["active_budget"] = val
+    raw = text or ""
+
+    budget_val: int | None = None
+    for pat in _BUDGET_EXPLICIT_PATTERNS:
+        for m in pat.finditer(raw):
+            val = _parse_positive_int(m.group(1))
+            if val is not None:
+                budget_val = val
+                break
+        if budget_val is not None:
             break
-    eta_m = _ETA_PATTERN.search(text or "")
+
+    if budget_val is None:
+        for pat in (*_BUDGET_HINGLISH_PATTERNS, *_BUDGET_BARE_PATTERNS):
+            for m in pat.finditer(raw):
+                val = _parse_positive_int(m.group(1))
+                if val is not None and (min_dish_price is None or val >= min_dish_price):
+                    budget_val = val
+                    break
+            if budget_val is not None:
+                break
+
+    if budget_val is not None:
+        updated["active_budget"] = budget_val
+
+    eta_m = _ETA_PATTERN.search(raw)
     if eta_m:
-        val = int(eta_m.group(1))
-        if val > 0:
+        val = _parse_positive_int(eta_m.group(1) or eta_m.group(2))
+        if val is not None:
             updated["max_eta"] = val
-    if _SPICE_HIGH_PATTERN.search(text or ""):
-        updated["min_spice"] = 3
-    if _JAIN_PATTERN.search(text or ""):
+    # Spice preference is intentionally NOT regex-extracted (not an M5 guardrail);
+    # the LLM handles negations, swaps, questions, and Hinglish via tool min_spice/max_spice.
+    updated.pop("min_spice", None)
+    if _JAIN_PATTERN.search(raw):
         updated["jain_only"] = True
     return updated
+
+
+def _build_empty_reply_fallback(
+    *,
+    tool_steps: int,
+    trace: list[dict[str, Any]],
+    current_cart: dict[str, Any],
+) -> str:
+    """Produce an honest fallback reply when the model emits no text (never fake 'Done!')."""
+    item_count = int(current_cart.get("item_count") or 0)
+    total = int(current_cart.get("total") or 0)
+    cart_summary = (
+        f"Your cart currently has {item_count} item(s) (₹{total})."
+        if item_count > 0
+        else "Your cart is currently empty."
+    )
+
+    if tool_steps >= MAX_TOOL_ITERATIONS:
+        last_err = next((ev for ev in reversed(trace) if ev.get("is_error")), None)
+        err_msg = ""
+        if last_err and isinstance(last_err.get("output"), dict):
+            err_msg = str(last_err["output"].get("message") or "").strip()
+        if err_msg:
+            return (
+                f"I hit my tool-call limit ({MAX_TOOL_ITERATIONS} steps) before finishing your request. "
+                f"Last error: {err_msg} {cart_summary} Please try refining your request."
+            )
+        return (
+            f"I hit my tool-call limit ({MAX_TOOL_ITERATIONS} steps) before finishing your request. "
+            f"{cart_summary} Please try refining your request."
+        )
+
+    placed = next(
+        (
+            ev["output"].get("order_id")
+            for ev in reversed(trace)
+            if ev.get("tool_name") == "place_order"
+            and not ev.get("is_error")
+            and isinstance(ev.get("output"), dict)
+            and ev["output"].get("order_id")
+        ),
+        None,
+    )
+    if placed:
+        return f"Order {placed} has been placed. Please check your Orders panel for live updates."
+
+    if item_count > 0:
+        return f"{cart_summary} Let me know how you'd like to proceed."
+
+    return f"I couldn't complete that request right now. {cart_summary} Please try rephrasing or giving a bit more detail."
 
 
 def _is_confirmation_expired(expires_at_iso: str | None) -> bool:
@@ -440,6 +612,12 @@ def _update_conv_state_from_turn(
             if tname == "clear_cart":
                 cleared_cart = True
                 state.pop("active_budget", None)
+            elif out.get("active_budget") is not None:
+                tool_ab = int(out["active_budget"])
+                existing_ab = state.get("active_budget")
+                state["active_budget"] = (
+                    min(int(existing_ab), tool_ab) if existing_ab is not None else tool_ab
+                )
             if not preview_called_this_turn:
                 state["pending_confirmation_id"] = None
                 state["pending_total"] = None
@@ -534,7 +712,55 @@ async def run_genie_turn(
     stored = dict(conv.state or {})
     history = _deserialize_messages(stored.get("messages") or [])
     prior_meta = dict(stored.get("meta") or {})
-    meta = _extract_constraints(message, prior_meta)
+    meta = _extract_constraints(message, prior_meta, min_dish_price=_get_min_dish_price(db))
+    prior_active_budget = prior_meta.get("active_budget")
+    meta = _extract_constraints(message, prior_meta, min_dish_price=_get_min_dish_price(db))
+    new_active_budget = meta.get("active_budget")
+    budget_update_note: str | None = None
+    if (
+        new_active_budget is not None
+        and prior_active_budget is not None
+        and int(new_active_budget) != int(prior_active_budget)
+    ):
+        # Only trusted HumanMessage parsing may raise/change carts.active_budget here.
+        # Direct MCP/REST add_to_cart & update_cart_item remain strictly non-loosening,
+        # and the >₹2,000 high-value confirmation gate is untouched.
+        try:
+            cart_service.set_cart_budget(db, user, int(new_active_budget))
+            budget_update_note = (
+                f"Active request budget updated from ₹{int(prior_active_budget)} "
+                f"to ₹{int(new_active_budget)} based on the user's explicit message. "
+                "Briefly inform the user of this budget update in your reply."
+            )
+        except PolicyError:
+            meta["active_budget"] = int(prior_active_budget)
+            budget_update_note = (
+                f"The user requested lowering the budget from ₹{int(prior_active_budget)} "
+                f"to ₹{int(new_active_budget)}, which is below the current cart total. "
+                f"The active budget remains ₹{int(prior_active_budget)} until items are removed or adjusted."
+            )
+    elif new_active_budget is not None and prior_active_budget is None:
+        existing_cart = cart_service.get_or_create_active_cart(db, user)
+        if (
+            existing_cart.active_budget is not None
+            and int(existing_cart.active_budget) != int(new_active_budget)
+        ):
+            old_b = int(existing_cart.active_budget)
+            try:
+                cart_service.set_cart_budget(db, user, int(new_active_budget))
+                budget_update_note = (
+                    f"Active request budget updated from ₹{old_b} "
+                    f"to ₹{int(new_active_budget)} based on the user's explicit message. "
+                    "Briefly inform the user of this budget update in your reply."
+                )
+            except PolicyError:
+                meta["active_budget"] = old_b
+                budget_update_note = (
+                    f"The user requested lowering the budget from ₹{old_b} "
+                    f"to ₹{int(new_active_budget)}, which is below the current cart total. "
+                    f"The active budget remains ₹{old_b} until items are removed or adjusted."
+                )
+
     user_profile = serialize_user_profile(db, user)
 
     reply_class = classify_user_reply(message)
@@ -549,7 +775,9 @@ async def run_genie_turn(
     model_used = settings.gemini_model
     start_time = time.perf_counter()
 
-    system_msg = SystemMessage(content=build_system_prompt(user_profile, meta))
+    system_msg = SystemMessage(
+        content=build_system_prompt(user_profile, meta, budget_update_note=budget_update_note)
+    )
     human_msg = HumanMessage(content=message.strip())
 
     # Deterministic per-turn flags for the execution-layer approval gate
@@ -755,6 +983,11 @@ async def run_genie_turn(
             {"messages": [*history, human_msg], "tool_steps": 0}
         )
 
+    # Refresh identity map so mutations committed by the MCP server session
+    # (e.g. carts.active_budget) are reflected even with expire_on_commit=False.
+    db.expire_all()
+    current_cart = cart_service.view_cart(db, user)
+
     final_messages: list[BaseMessage] = final_state["messages"]
     last_ai = next(
         (m for m in reversed(final_messages) if isinstance(m, AIMessage)),
@@ -762,7 +995,11 @@ async def run_genie_turn(
     )
     reply_text = _message_to_text(last_ai).strip()
     if not reply_text:
-        reply_text = "Done! Please check your cart or order details."
+        reply_text = _build_empty_reply_fallback(
+            tool_steps=int(final_state.get("tool_steps") or 0),
+            trace=trace,
+            current_cart=current_cart,
+        )
 
     new_meta = _update_conv_state_from_turn(
         meta,
@@ -792,7 +1029,6 @@ async def run_genie_turn(
     db.commit()
 
     latency_ms = int((time.perf_counter() - start_time) * 1000)
-    current_cart = cart_service.view_cart(db, user)
 
     return {
         "conversation_id": conv.id,

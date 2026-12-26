@@ -6,7 +6,8 @@ import secrets
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -381,8 +382,15 @@ def place_order(db: Session, user: User, confirmation_id: str) -> dict[str, Any]
 def advance_order_status(
     db: Session, order: Order, now: datetime | None = None
 ) -> Order:
-    """Lazily catch up persisted order status transitions based on elapsed time."""
-    if order.status in ("DELIVERED", "CANCELLED"):
+    """Lazily catch up persisted order status transitions based on elapsed time.
+
+    Safe under concurrent callers on both SQLite and PostgreSQL via an atomic
+    conditional UPDATE on orders.status plus UNIQUE(order_id, new_status) on
+    order_status_events.
+    """
+    order_id = order.id
+    old_status = order.status
+    if old_status in ("DELIVERED", "CANCELLED"):
         return order
 
     interval = max(1, settings.order_status_interval_seconds)
@@ -390,28 +398,44 @@ def advance_order_status(
     placed_at = ensure_utc(order.placed_at)
     elapsed_seconds = max(0.0, (current_time - placed_at).total_seconds())
     target_idx = min(len(ORDER_LIFECYCLE) - 1, int(elapsed_seconds // interval))
-    current_idx = ORDER_LIFECYCLE.index(order.status)
+    current_idx = ORDER_LIFECYCLE.index(old_status)
 
     if target_idx <= current_idx:
         return order
 
-    prev = order.status
-    for idx in range(current_idx + 1, target_idx + 1):
-        nxt = ORDER_LIFECYCLE[idx]
-        event_time = placed_at + timedelta(seconds=idx * interval)
-        db.add(
-            OrderStatusEvent(
-                order_id=order.id,
-                old_status=prev,
-                new_status=nxt,
-                created_at=event_time,
-            )
+    target_status = ORDER_LIFECYCLE[target_idx]
+    try:
+        claim = db.execute(
+            update(Order)
+            .where(Order.id == order_id, Order.status == old_status)
+            .values(status=target_status, updated_at=current_time)
+            .execution_options(synchronize_session=False)
         )
-        prev = nxt
+        if claim.rowcount != 1:
+            db.rollback()
+            refreshed = db.get(Order, order_id)
+            return refreshed if refreshed is not None else order
 
-    order.status = prev
-    order.updated_at = current_time
-    db.commit()
+        prev = old_status
+        for idx in range(current_idx + 1, target_idx + 1):
+            nxt = ORDER_LIFECYCLE[idx]
+            event_time = placed_at + timedelta(seconds=idx * interval)
+            db.add(
+                OrderStatusEvent(
+                    order_id=order_id,
+                    old_status=prev,
+                    new_status=nxt,
+                    created_at=event_time,
+                )
+            )
+            prev = nxt
+
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        refreshed = db.get(Order, order_id)
+        return refreshed if refreshed is not None else order
+
     db.refresh(order)
     return order
 
@@ -491,36 +515,55 @@ def cancel_order(db: Session, user: User, order_id: str) -> dict[str, Any]:
     order = _get_user_order(db, user, order_id)
     order = advance_order_status(db, order)
 
-    if order.status == "CANCELLED":
-        raise PolicyError(
-            code="ORDER_ALREADY_CANCELLED",
-            message=f"Order '{order.id}' is already cancelled.",
-            http_status=409,
-        )
-    if order.status not in CANCELLABLE_STATUSES:
+    def _raise_for_status(status_val: str) -> None:
+        if status_val == "CANCELLED":
+            raise PolicyError(
+                code="ORDER_ALREADY_CANCELLED",
+                message=f"Order '{order_id}' is already cancelled.",
+                http_status=409,
+            )
         raise PolicyError(
             code="ORDER_NOT_CANCELLABLE",
             message=(
-                f"Order '{order.id}' cannot be cancelled because it is already in "
-                f"status '{order.status}'."
+                f"Order '{order_id}' cannot be cancelled because it is already in "
+                f"status '{status_val}'."
             ),
             http_status=409,
-            details={"order_id": order.id, "status": order.status},
+            details={"order_id": order_id, "status": status_val},
         )
 
-    now = utcnow()
     old_status = order.status
-    order.status = "CANCELLED"
-    order.updated_at = now
-    db.add(
-        OrderStatusEvent(
-            order_id=order.id,
-            old_status=old_status,
-            new_status="CANCELLED",
-            created_at=now,
+    if old_status not in CANCELLABLE_STATUSES:
+        _raise_for_status(old_status)
+
+    now = utcnow()
+    oid = order.id
+    try:
+        claim = db.execute(
+            update(Order)
+            .where(Order.id == oid, Order.status == old_status)
+            .values(status="CANCELLED", updated_at=now)
+            .execution_options(synchronize_session=False)
         )
-    )
-    db.commit()
+        if claim.rowcount != 1:
+            db.rollback()
+            refreshed = db.get(Order, oid)
+            _raise_for_status(refreshed.status if refreshed is not None else old_status)
+
+        db.add(
+            OrderStatusEvent(
+                order_id=oid,
+                old_status=old_status,
+                new_status="CANCELLED",
+                created_at=now,
+            )
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        refreshed = db.get(Order, oid)
+        _raise_for_status(refreshed.status if refreshed is not None else "CANCELLED")
+
     db.refresh(order)
     return serialize_order(db, order)
 
