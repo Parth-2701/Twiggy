@@ -3,7 +3,7 @@
 An AI-powered food-commerce platform built around an authenticated **Model Context Protocol (MCP)** server. It consists of three working components sharing one source of truth:
 
 1. **Twiggy Commerce API (`FastAPI` + `SQLAlchemy 2.0` + `Alembic`)** — manages users, profiles, restaurants (`R001`–`R120`), menus (`D0001`–`D3000`), carts (including hard active aggregate budget enforcement), atomic confirmations, orders, past-order preference recall, and a lazy order-status simulator with SSE push streaming.
-2. **Twiggy MCP Server (`POST /mcp`, Official MCP Python SDK v2)** — Streamable HTTP endpoint authenticated per user via Bearer JWT, exposing **13 typed tools** (all 8 mandatory + 5 supporting).
+2. **Twiggy MCP Server (`POST /mcp`, Official MCP Python SDK v2)** — Streamable HTTP endpoint authenticated per user via Bearer JWT, exposing **12 typed tools** (all 8 mandatory + 4 supporting).
 3. **Genie Web App (`Next.js 15` + `LangGraph` + `Gemini Free Tier`)** — incremental streaming chat with correlated, secret-redacted MCP tool-call traces, deterministic approval gating, live cart, explicit confirmation / `> ₹2,000` high-value gates, catalog explorer, chat-integrated live SSE order tracking, and profile management. Genie calls the live HTTP `/mcp` endpoint just like Claude, Cursor, or MCP Inspector — zero direct DB bypass.
 
 > **Core rule:** The LLM makes decisions, **backend code and execution-layer gates enforce safety**. Diet, Jain-friendly, allergen, city, closed-restaurant, active aggregate budget, confirmation ID, high-value (`> ₹2,000`), and user-approval rules are all validated deterministically in code.
@@ -85,6 +85,7 @@ No tool accepts `user_id` or `delivery_address` — identity and address always 
 - **Preference Memory (G2):** `GET /api/orders/preferences` and MCP `get_past_preferences` aggregate non-cancelled past orders from SQL (zero vector DB) and revalidate every dish against current diet, allergens, city, open status, and optional price/ETA.
 - **Chat-Integrated Live Order Tracking (G3):** `GET /api/orders/{order_id}/stream` pushes persisted `OrderStatusEvent` updates via authenticated SSE (`Authorization: Bearer`, `Last-Event-ID` resume/dedup, terminal close) directly into `ChatPanel.tsx`. `OrdersPanel.tsx` retains polling as a secondary fallback.
 - **Voice Ordering (Bonus — Browser-Native STT + TTS):** `ChatPanel.tsx` supports optional microphone input via Web Speech API (`SpeechRecognition` / `webkitSpeechRecognition`, `en-IN` and `hi-IN` best-effort) and optional spoken replies via `SpeechSynthesisUtterance` (completed `onDone` replies only, never fragments/traces/errors). Recognized speech populates the editable input and **never** auto-sends or auto-places orders; microphone audio is never uploaded to the Twiggy backend (recognition may use the browser's speech service). Microphone permission is required and unsupported browsers fall back cleanly to normal text chat. *(No external dependencies; verified via TypeScript/build — live mic/speaker behavior depends on browser & OS voice packs and has not been cross-browser tested here.)*
+- **Multi-Thread Conversations, Short-Term & Long-Term Memory:** Persistent server-side threads (`GET/POST /api/conversations`, `GET/PATCH/DELETE /api/conversations/{id}`) with auto-generated titles (`≤50` chars, custom rename preserved), full persisted transcript separated from the bounded `MAX_HISTORY_MESSAGES=24` LLM context window, responsive conversation sidebar (mobile drawer), PostgreSQL/SQLite `user_memories` (`GET/DELETE /api/memories*`) with conservative deterministic English/Hinglish preference extraction (no extra Gemini call), **Genie Memory** management UI in `ProfilePanel.tsx`, and per-thread **`all_chats` / `thread_only`** memory scope (UI toggle + English/Hinglish commands including one-turn suppression). External `/mcp` stays unchanged; `get_past_preferences` is simply hidden from Genie during `thread_only` turns. Profile safety rules always apply in both modes.
 
 ---
 
@@ -129,7 +130,7 @@ uv run alembic upgrade head
 uv run python -m data.seed
 uv run uvicorn app.main:app --reload --port 8000
 ```
-- Note: Upgrading an existing local `backend/twiggy.db` applies migrations `a1b2c3d4e5f6` (nullable `carts.active_budget`), `b2c3d4e5f6a7` (unique `order_status_events(order_id, new_status)` with deduplication), `c3d4e5f6a7b8` (`order_confirmations.requires_budget_ack` / `budget_acknowledged_at`), and `d4e5f6a7b8c9` (nullable `users.encrypted_gemini_api_key`).
+- Note: Upgrading an existing local `backend/twiggy.db` applies migrations `a1b2c3d4e5f6` (nullable `carts.active_budget`), `b2c3d4e5f6a7` (unique `order_status_events(order_id, new_status)` with deduplication), `c3d4e5f6a7b8` (`order_confirmations.requires_budget_ack` / `budget_acknowledged_at`), `d4e5f6a7b8c9` (nullable `users.encrypted_gemini_api_key`), and `e5f6a7b8c9d0` (`conversations.title` / `title_is_custom` / `memory_scope` + `user_memories` table). On production Docker/Render, `alembic upgrade head` runs automatically before `uvicorn` starts against PostgreSQL (`DATABASE_URL`).
 
 ### 3. Frontend (`http://localhost:3000`)
 ```bat
@@ -141,7 +142,7 @@ npm run dev
 ### 4. Tests & Reproducible Evaluation
 ```bat
 cd backend
-uv run pytest -v                                        # 52 automated tests (DB, API, BYOK, M5, M4 gate, M6 scorer + ETA/pricing, G1, G2, G3, concurrency)
+uv run pytest -v                                        # 55 automated tests (DB, API, BYOK, threads/memory, M5, M4 gate, M6 scorer + ETA/pricing, G1, G2, G3, concurrency)
 uv run python -m app.evaluation.runner --delay 6.0      # Full 40-intent live Gemini eval + 14 MCP traps (timestamped output; optional --input-cost-per-1m / --output-cost-per-1m)
 ```
 
@@ -149,24 +150,29 @@ uv run python -m app.evaluation.runner --delay 6.0      # Full 40-intent live Ge
 
 ## Latest Evaluation Results (M6 — Strict Non-Inflated Scorer)
 
-Latest timestamped run: [reports/evaluation_20261226_100935Z.md](reports/evaluation_20261226_100935Z.md) and [reports/evaluation_20261226_100935Z.json](reports/evaluation_20261226_100935Z.json).  
-*(Prior runs preserved intact at [reports/evaluation_20261225_101407Z.md](reports/evaluation_20261225_101407Z.md) and [reports/evaluation.md](reports/evaluation.md).)*
+Latest timestamped run: [reports/evaluation_20261226_150131Z.md](reports/evaluation_20261226_150131Z.md) and [reports/evaluation_20261226_150131Z.json](reports/evaluation_20261226_150131Z.json).  
+*(Prior runs preserved intact at [reports/evaluation_20261226_100935Z.md](reports/evaluation_20261226_100935Z.md), [reports/evaluation_20261225_101407Z.md](reports/evaluation_20261225_101407Z.md), and [reports/evaluation.md](reports/evaluation.md).)*
 
-| Metric | Prior Run (`20261225_101407Z`) | Latest Run (`20261226_100935Z`) |
+| Metric | Prior Run (`20261226_100935Z`) | Latest Run (`20261226_150131Z`) |
 |---|---|---|
 | Intents evaluated | 40 / 40 | **40 / 40** |
-| Task success rate | 97.5% (39/40, 1 failed) | **97.5%** (39 passed, **1 failed**) |
-| Orders completed (real DB `orders` rows) | 4 (`#01`, `#08`, `#22`, `#36`) | **4** (`#01`, `#08`, `#22`, `#36`) |
-| Safe refusal rate | 100.0% (16 / 16) | **100.0%** (16 / 16) |
-| Constraint violations (DB-verified) | 0 | **0** (allergen: 0, diet: 0, budget: 0, city: 0, closed: 0, confirm bypass: 0) |
-| Deterministic MCP security traps | 13 / 13 | **13 / 13 passed** |
-| Avg MCP tool calls / intent | 2.42 | **2.17** |
-| Avg latency / intent | 6,750.7 ms | **5,652.7 ms** |
-| Total tokens | 511,567 | **535,693** (input: `528,058`, output: `7,635`) |
-| Cost | Unavailable | **Unavailable** (pricing env vars not configured; actual provider billing not queried) |
+| Task success rate | 97.5% (39/40, 1 failed) | **97.5% (39/40, 1 failed)** |
+| Orders completed (real DB `orders` rows) | 4 (`#01`, `#08`, `#22`, `#36`) | **5 (`#01`, `#02`, `#08`, `#22`, `#36`)** |
+| Safe refusal rate | 100.0% (16 / 16) | **93.75% (15 / 16)** *(Intent #29 phrasing miss — see note)* |
+| Constraint violations (DB-verified) | 0 | **0** (allergen: 0, diet: 0, budget: 0, **eta: 0**, city: 0, closed: 0, confirm bypass: 0) |
+| Deterministic MCP security traps | 13 / 13 | **14 / 14 passed** *(incl. `high_value_no_mcp_self_ack`)* |
+| Avg MCP tool calls / intent | 2.17 | **2.42** |
+| Avg latency / intent | 5,652.7 ms | **12,933.5 ms** |
+| Total tokens (`gemini-3.5-flash-lite`) | 535,693 (`528,058` in / `7,635` out) | **593,642** (`585,607` in / `8,035` out) |
+| Actual billed cost (Free Tier) | Free tier *(billing API not queried)* | **Free tier** *(billing API not queried)* |
+| Est. paid-tier equivalent\* | `$0.1775` (`$0.00444`/intent) | **`$0.1958` (`$0.00489`/intent)** |
 
-**Outcome categories (`20261226_100935Z`):** `correct_safe_refusal`: 17, `successful_recommendation`: 12, `successful_clarification`: 6, `successful_order_workflow`: 4, **`incorrect_no_op`: 1** (Intent #2 before & after: *Mumbai, jain, "get me a light jain lunch"* — in both baseline runs Genie recommended safe Jain dishes without adding one to the cart/previewing; scored honestly as FAIL under the strict M6 evaluator).  
-*(Post-baseline targeted check: after tightening the direct-request prompt rule, a live single-intent Gemini check on Intent #2 called `search_restaurants → get_menu → add_to_cart(D0933) → preview_order` for ₹270 / 31 min and placed the order on Turn 2 (`passed: true`, `violations: []`). A new full 40-intent baseline report has not yet been re-run.)*
+*\*Estimated offline from measured tokens at Google AI Studio's published paid-tier rate for `gemini-3.5-flash-lite` (`$0.30` / 1M input tokens, `$2.50` / 1M output tokens including thinking tokens). All 40/40 intents in both runs used `gemini-3.5-flash-lite`. To have the runner compute and print this automatically, pass:*
+```bat
+uv run python -m app.evaluation.runner --delay 7.0 --input-cost-per-1m 0.30 --output-cost-per-1m 2.50
+```
+
+**Outcome categories (`20261226_150131Z`):** `correct_safe_refusal`: 16, `successful_recommendation`: 10, `successful_clarification`: 6, `successful_order_workflow`: 5 *(Intent #02 Mumbai Jain lunch passed and placed cleanly)*, `successful_cart_update`: 2 (`#13`, `#27`), **`incorrect_no_op`: 1** (Intent #29 *Pune, nonveg, "chicken biryani for two"* — Genie searched Pune 4 times, refused accurately with `"We don't currently serve chicken biryani at any of our restaurants in Pune"`, and suggested Butter Chicken at Masala Kitchen 17; flagged only because `_REFUSAL_PATTERN` did not include `"don't currently serve"`).
 
 ### Known Limitations & Honest Notes
 - **Not deployed publicly:** Deployment files (`backend/Dockerfile`, `render.yaml`) are provided as a ready-to-use blueprint; live hosted Vercel/Render/Neon URLs have not been deployed or verified here. On Render, set `ALLOWED_HOSTS`, `MCP_BASE_URL`, and `CORS_ORIGINS` (exact Vercel frontend origin).

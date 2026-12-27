@@ -27,7 +27,7 @@ from app.api.deps import serialize_user_profile
 from app.config import settings
 from app.database.models import AgentEvent, Cart, CartItem, Conversation, Dish, Restaurant, User
 from app.security import ensure_utc, utcnow
-from app.services import ai_key_service, cart_service, order_service
+from app.services import ai_key_service, cart_service, memory_service, order_service
 from app.services.catalog_service import get_user_delivery_location
 from app.services.eta_service import calculate_eta
 from app.services.policy_engine import (
@@ -654,12 +654,11 @@ def _message_to_text(message: BaseMessage) -> str:
 
 
 def _serialize_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
-    """Persist clean human/assistant text turns only.
+    """Persist the FULL clean human/assistant transcript for reopening previous chats.
 
     Raw tool_calls and ToolMessage JSON blobs stay inside the active LangGraph turn
-    (and in agent_events for audit/UI traces). Dropping them between turns prevents
-    Gemini 400 function-call turn-order errors when history is trimmed and cuts
-    repeated input-token usage significantly on the free tier.
+    (and in agent_events for audit/UI traces). LLM token usage is bounded separately
+    by _window_messages_for_llm().
     """
     out: list[dict[str, Any]] = []
     for msg in messages:
@@ -671,8 +670,16 @@ def _serialize_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
             text = _message_to_text(msg).strip()
             if text:
                 out.append({"role": "ai", "content": text})
-    trimmed = out[-MAX_HISTORY_MESSAGES:]
-    while trimmed and trimmed[0]["role"] != "human":
+    return out
+
+
+def _window_messages_for_llm(
+    history: list[BaseMessage],
+    limit: int = MAX_HISTORY_MESSAGES,
+) -> list[BaseMessage]:
+    """Return bounded recent alternating turns starting on a HumanMessage for the LLM."""
+    trimmed = history[-limit:] if limit > 0 else list(history)
+    while trimmed and not isinstance(trimmed[0], HumanMessage):
         trimmed.pop(0)
     return trimmed
 
@@ -1114,11 +1121,57 @@ async def run_genie_turn(
     if on_conversation is not None:
         on_conversation(conv.id)
     stored = dict(conv.state or {})
-    history = _deserialize_messages(stored.get("messages") or [])
+    full_history = _deserialize_messages(stored.get("messages") or [])
+    llm_history = _window_messages_for_llm(full_history, MAX_HISTORY_MESSAGES)
     last_ai_text = next(
-        (_message_to_text(m) for m in reversed(history) if isinstance(m, AIMessage)),
+        (_message_to_text(m) for m in reversed(full_history) if isinstance(m, AIMessage)),
         "",
     )
+
+    # Detect explicit memory-mode switch BEFORE memory extraction or retrieval
+    # so the change takes effect on THIS exact request.
+    mode_cmd = memory_service.detect_memory_mode_command(message)
+    memory_notice: str | None = None
+    mode_ack_text: str | None = None
+    if mode_cmd == "thread_only":
+        conv.memory_scope = "thread_only"
+        effective_memory_scope = "thread_only"
+        mode_ack_text = "Memory mode switched to **This chat only** — I won't use saved preferences or previous chats in this thread."
+        memory_notice = "The user switched this conversation to thread_only mode. Acknowledge briefly and do not use previous chats or past orders."
+    elif mode_cmd == "all_chats":
+        conv.memory_scope = "all_chats"
+        effective_memory_scope = "all_chats"
+        mode_ack_text = "Memory mode switched to **All chats** — I can use your saved preferences and past orders again."
+        memory_notice = "The user switched this conversation back to all_chats mode. Acknowledge briefly."
+    elif mode_cmd == "thread_only_once":
+        effective_memory_scope = "thread_only"
+        mode_ack_text = "For this answer only, I'm not using memories from previous chats."
+        memory_notice = "For THIS answer only, do not use memories from previous chats or past orders; the saved conversation mode is unchanged."
+    else:
+        effective_memory_scope = (
+            conv.memory_scope if conv.memory_scope in memory_service.VALID_MEMORY_SCOPES else "all_chats"
+        )
+
+    allow_cross_chat = effective_memory_scope == "all_chats"
+    if allow_cross_chat:
+        memory_service.upsert_extracted_memories(
+            db, user, message, source_conversation_id=conv.id
+        )
+        memory_context = memory_service.build_memory_context(
+            db, user, query=message, allow_cross_chat=True
+        )
+    else:
+        memory_context = ""
+
+    # Auto-generate title deterministically from first user message (never overwrites custom title)
+    if not conv.title_is_custom and (not conv.title or conv.title == "New chat"):
+        conv.title = memory_service.generate_conversation_title(message)
+
+    # Persist scope/title/extracted memories BEFORE MCP calls & db.expire_all() so
+    # an identity-map refresh after tool execution can never revert uncommitted changes.
+    conv.updated_at = utcnow()
+    db.commit()
+
     prior_meta = dict(stored.get("meta") or {})
     prior_active_budget = prior_meta.get("active_budget")
     meta = _extract_constraints(
@@ -1190,7 +1243,14 @@ async def run_genie_turn(
     start_time = time.perf_counter()
 
     system_msg = SystemMessage(
-        content=build_system_prompt(user_profile, meta, budget_update_note=budget_update_note)
+        content=build_system_prompt(
+            user_profile,
+            meta,
+            budget_update_note=budget_update_note,
+            memory_context=memory_context,
+            memory_scope=effective_memory_scope,
+            memory_notice=memory_notice,
+        )
     )
     human_msg = HumanMessage(content=message.strip())
 
@@ -1231,14 +1291,21 @@ async def run_genie_turn(
                 }
             ) if on_tool_end else None,
         )
-        tools_by_name = {t.name: t for t in tools}
+        # In thread_only mode (or thread_only_once), hide get_past_preferences from Genie
+        # while keeping the external /mcp server and its schema completely unchanged.
+        agent_tools = (
+            tools
+            if allow_cross_chat
+            else [t for t in tools if t.name != "get_past_preferences"]
+        )
+        tools_by_name = {t.name: t for t in agent_tools}
 
         if llm is not None:
             primary_llm = llm
         else:
             assert effective_key is not None
             primary_llm = build_default_llm(settings.gemini_model, api_key=effective_key)
-        primary_bound = primary_llm.bind_tools(tools)
+        primary_bound = primary_llm.bind_tools(agent_tools)
 
         fallback_bound = None
         if (
@@ -1250,7 +1317,7 @@ async def run_genie_turn(
             fallback_bound = build_default_llm(
                 settings.gemini_fallback_model,
                 api_key=effective_key,
-            ).bind_tools(tools)
+            ).bind_tools(agent_tools)
 
         async def agent_node(state: GenieState) -> dict[str, Any]:
             nonlocal model_used
@@ -1555,7 +1622,7 @@ async def run_genie_turn(
         graph = builder.compile()
 
         final_state = await graph.ainvoke(
-            {"messages": [*history, human_msg], "tool_steps": 0}
+            {"messages": [*llm_history, human_msg], "tool_steps": 0}
         )
 
     # Refresh identity map so mutations committed by the MCP server session
@@ -1575,6 +1642,10 @@ async def run_genie_turn(
             trace=trace,
             current_cart=current_cart,
         )
+
+    # Guarantee explicit memory-mode switch acknowledgement is always visible
+    if mode_ack_text and mode_ack_text.lower()[:24] not in reply_text.lower():
+        reply_text = f"{mode_ack_text}\n\n{reply_text}" if reply_text else mode_ack_text
 
     # Guarantee M4: whenever an uninvalidated preview_order ran this turn, ensure the
     # authoritative backend preview is actually displayed in reply_text before arming approval.
@@ -1597,16 +1668,17 @@ async def run_genie_turn(
         prior_hv_stage=prior_hv_stage,
         prior_budget_stage=prior_budget_stage,
     )
-    serialized_messages = _serialize_messages(final_messages)
-    if preview_appended:
-        if serialized_messages and serialized_messages[-1]["role"] == "ai":
-            serialized_messages[-1] = {"role": "ai", "content": reply_text}
-        else:
-            serialized_messages.append({"role": "ai", "content": reply_text})
+    new_meta["memory_scope"] = conv.memory_scope
+
+    # Persist FULL clean transcript (older turns before LLM window + current turn's new messages)
+    prior_serialized = _serialize_messages(full_history)
+    turn_serialized = _serialize_messages([human_msg, AIMessage(content=reply_text)])
+    serialized_messages = [*prior_serialized, *turn_serialized]
     conv.state = {
         "messages": serialized_messages,
         "meta": new_meta,
     }
+    conv.updated_at = utcnow()
     for ev in trace:
         db.add(
             AgentEvent(
@@ -1625,6 +1697,9 @@ async def run_genie_turn(
 
     return {
         "conversation_id": conv.id,
+        "title": conv.title,
+        "memory_scope": conv.memory_scope,
+        "effective_memory_scope": effective_memory_scope,
         "reply": reply_text,
         "tool_calls": trace,
         "tool_call_count": len(trace),

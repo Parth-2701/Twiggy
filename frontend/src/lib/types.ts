@@ -52,6 +52,40 @@ export interface AiSettings {
   shared_key_available: boolean;
 }
 
+export type MemoryScope = "all_chats" | "thread_only";
+
+export interface ConversationSummary {
+  conversation_id: string;
+  title: string;
+  title_is_custom: boolean;
+  memory_scope: MemoryScope;
+  message_count: number;
+  last_message_preview: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConversationDetail extends Omit<ConversationSummary, "message_count" | "last_message_preview"> {
+  messages: { role: string; content: string }[];
+  meta: Record<string, unknown>;
+  tool_events: {
+    tool_name: string;
+    input: Record<string, unknown>;
+    output: unknown;
+    latency_ms: number;
+    is_error: boolean;
+    created_at: string;
+  }[];
+}
+
+export interface UserMemoryItem {
+  id: string;
+  category: string;
+  memory_value: string;
+  source: string;
+  updated_at: string;
+}
+
 export interface RestaurantSummary {
   id: string;
   name: string;

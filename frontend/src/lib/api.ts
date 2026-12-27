@@ -1,12 +1,16 @@
 import type {
   AiSettings,
   CartResponse,
+  ConversationDetail,
+  ConversationSummary,
   DietType,
+  MemoryScope,
   MenuResponse,
   OrderResponse,
   PreviewOrderResponse,
   RestaurantSummary,
   ToolCallRecord,
+  UserMemoryItem,
   UserProfile,
 } from "./types";
 
@@ -237,6 +241,62 @@ export const api = {
       token
     );
   },
+
+  listConversations(token: string) {
+    return request<{ conversations: ConversationSummary[] }>("/api/conversations", {}, token);
+  },
+
+  createConversation(token: string, payload: { title?: string; memory_scope?: MemoryScope } = {}) {
+    return request<ConversationSummary>(
+      "/api/conversations",
+      { method: "POST", body: JSON.stringify(payload) },
+      token
+    );
+  },
+
+  getConversation(token: string, conversationId: string) {
+    return request<ConversationDetail>(
+      `/api/conversations/${encodeURIComponent(conversationId)}`,
+      {},
+      token
+    );
+  },
+
+  updateConversation(
+    token: string,
+    conversationId: string,
+    payload: { title?: string; memory_scope?: MemoryScope }
+  ) {
+    return request<ConversationSummary>(
+      `/api/conversations/${encodeURIComponent(conversationId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+      token
+    );
+  },
+
+  deleteConversation(token: string, conversationId: string) {
+    return request<{ deleted: boolean; conversation_id: string }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}`,
+      { method: "DELETE" },
+      token
+    );
+  },
+
+  listMemories(token: string) {
+    return request<{ memories: UserMemoryItem[] }>("/api/memories", {}, token);
+  },
+
+  deleteMemory(token: string, memoryId: string) {
+    return request<{ deleted: boolean }>(
+      `/api/memories/${encodeURIComponent(memoryId)}`,
+      { method: "DELETE" },
+      token
+    );
+  },
+
+  clearMemories(token: string) {
+    return request<{ deleted_count: number }>("/api/memories", { method: "DELETE" }, token);
+  },
 };
 
 export interface OrderStatusPushEvent {
@@ -305,6 +365,9 @@ export interface ChatStreamHandlers {
   onCart?: (cart: CartResponse) => void;
   onDone?: (payload: {
     conversation_id: string;
+    title?: string;
+    memory_scope?: MemoryScope;
+    effective_memory_scope?: MemoryScope;
     reply: string;
     tool_calls: ToolCallRecord[];
     latency_ms: number;

@@ -307,12 +307,54 @@ class OrderStatusEvent(Base):
 
 class Conversation(Base):
     __tablename__ = "conversations"
+    __table_args__ = (
+        CheckConstraint(
+            "memory_scope IN ('all_chats', 'thread_only')",
+            name="ck_conversations_memory_scope",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
+    title: Mapped[str] = mapped_column(String(80), nullable=False, default="New chat")
+    title_is_custom: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    memory_scope: Mapped[str] = mapped_column(String(20), nullable=False, default="all_chats")
     state: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class UserMemory(Base):
+    __tablename__ = "user_memories"
+    __table_args__ = (
+        CheckConstraint(
+            "source IN ('chat', 'order', 'manual')",
+            name="ck_user_memories_source",
+        ),
+        UniqueConstraint(
+            "user_id",
+            "category",
+            "memory_key",
+            name="uq_user_memories_user_cat_key",
+        ),
+        Index("ix_user_memories_user_updated", "user_id", "updated_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    category: Mapped[str] = mapped_column(String(48), index=True, nullable=False)
+    memory_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    memory_value: Mapped[str] = mapped_column(String(280), nullable=False)
+    source: Mapped[str] = mapped_column(String(24), nullable=False, default="chat")
+    source_conversation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow

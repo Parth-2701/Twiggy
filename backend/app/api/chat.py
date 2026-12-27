@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.agent.graph import run_genie_turn
@@ -28,7 +28,9 @@ from app.api.deps import bearer_scheme, get_current_user
 from app.config import settings
 from app.database.connection import get_db
 from app.database.models import AgentEvent, Conversation, User
+from app.security import ensure_utc, utcnow
 from app.services.ai_key_service import resolve_effective_gemini_key
+from app.services.memory_service import VALID_MEMORY_SCOPES
 from app.services.policy_engine import PolicyError
 
 router = APIRouter(prefix="/api", tags=["chat"])
@@ -138,6 +140,9 @@ async def chat_with_genie(
                         "done",
                         {
                             "conversation_id": result["conversation_id"],
+                            "title": result.get("title"),
+                            "memory_scope": result.get("memory_scope"),
+                            "effective_memory_scope": result.get("effective_memory_scope"),
                             "reply": reply,
                             "tool_calls": result["tool_calls"],
                             "tool_call_count": result["tool_call_count"],
@@ -188,6 +193,76 @@ async def chat_with_genie(
     )
 
 
+class CreateConversationRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=80)
+    memory_scope: str = Field(default="all_chats")
+
+
+class UpdateConversationRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=80)
+    memory_scope: str | None = None
+
+
+def _serialize_conversation_summary(conv: Conversation) -> dict[str, Any]:
+    messages = (conv.state or {}).get("messages") or []
+    last_preview = ""
+    if messages:
+        last_preview = str(messages[-1].get("content") or "").strip().replace("\n", " ")[:120]
+    return {
+        "conversation_id": conv.id,
+        "title": conv.title or "New chat",
+        "title_is_custom": bool(conv.title_is_custom),
+        "memory_scope": conv.memory_scope if conv.memory_scope in VALID_MEMORY_SCOPES else "all_chats",
+        "message_count": len(messages),
+        "last_message_preview": last_preview,
+        "created_at": ensure_utc(conv.created_at).isoformat(),
+        "updated_at": ensure_utc(conv.updated_at).isoformat(),
+    }
+
+
+@router.get("/conversations")
+def list_conversations(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    rows = db.scalars(
+        select(Conversation)
+        .where(Conversation.user_id == user.id)
+        .order_by(Conversation.updated_at.desc(), Conversation.created_at.desc())
+    ).all()
+    return {"conversations": [_serialize_conversation_summary(r) for r in rows]}
+
+
+@router.post("/conversations", status_code=status.HTTP_201_CREATED)
+def create_conversation(
+    payload: CreateConversationRequest | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    req = payload or CreateConversationRequest()
+    scope = (req.memory_scope or "all_chats").strip()
+    if scope not in VALID_MEMORY_SCOPES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="memory_scope must be 'all_chats' or 'thread_only'.",
+        )
+    custom_title = (req.title or "").strip()
+    now = utcnow()
+    conv = Conversation(
+        user_id=user.id,
+        title=custom_title[:80] if custom_title else "New chat",
+        title_is_custom=bool(custom_title),
+        memory_scope=scope,
+        state={"messages": [], "meta": {"memory_scope": scope}},
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    return _serialize_conversation_summary(conv)
+
+
 @router.get("/conversations/{conversation_id}")
 def get_conversation(
     conversation_id: str,
@@ -207,6 +282,11 @@ def get_conversation(
     ).all()
     return {
         "conversation_id": conv.id,
+        "title": conv.title or "New chat",
+        "title_is_custom": bool(conv.title_is_custom),
+        "memory_scope": conv.memory_scope if conv.memory_scope in VALID_MEMORY_SCOPES else "all_chats",
+        "created_at": ensure_utc(conv.created_at).isoformat(),
+        "updated_at": ensure_utc(conv.updated_at).isoformat(),
         "messages": (conv.state or {}).get("messages", []),
         "meta": (conv.state or {}).get("meta", {}),
         "tool_events": [
@@ -216,8 +296,74 @@ def get_conversation(
                 "output": ev.output_payload,
                 "latency_ms": ev.latency_ms,
                 "is_error": ev.is_error,
-                "created_at": ev.created_at.isoformat(),
+                "created_at": ensure_utc(ev.created_at).isoformat(),
             }
             for ev in events
         ],
     }
+
+
+@router.patch("/conversations/{conversation_id}")
+def update_conversation(
+    conversation_id: str,
+    payload: UpdateConversationRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    conv = db.get(Conversation, conversation_id.strip())
+    if conv is None or conv.user_id != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found.",
+        )
+    if payload.title is not None:
+        cleaned_title = payload.title.strip()
+        if not cleaned_title:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Conversation title cannot be empty.",
+            )
+        conv.title = cleaned_title[:80]
+        conv.title_is_custom = True
+    if payload.memory_scope is not None:
+        scope = payload.memory_scope.strip()
+        if scope not in VALID_MEMORY_SCOPES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="memory_scope must be 'all_chats' or 'thread_only'.",
+            )
+        conv.memory_scope = scope
+        state_copy = dict(conv.state or {})
+        meta_copy = dict(state_copy.get("meta") or {})
+        meta_copy["memory_scope"] = scope
+        state_copy["meta"] = meta_copy
+        conv.state = state_copy
+    conv.updated_at = utcnow()
+    db.commit()
+    db.refresh(conv)
+    return _serialize_conversation_summary(conv)
+
+
+@router.delete("/conversations/{conversation_id}")
+def delete_conversation(
+    conversation_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    conv = db.get(Conversation, conversation_id.strip())
+    if conv is None or conv.user_id != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found.",
+        )
+    # Delete associated tool events explicitly; UserMemory rows use ON DELETE SET NULL
+    # and remain preserved along with profile, carts, orders, and other threads.
+    db.execute(
+        delete(AgentEvent).where(
+            AgentEvent.conversation_id == conv.id,
+            AgentEvent.user_id == user.id,
+        )
+    )
+    db.delete(conv)
+    db.commit()
+    return {"deleted": True, "conversation_id": conv.id}

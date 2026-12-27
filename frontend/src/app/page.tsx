@@ -155,7 +155,9 @@ export default function HomePage() {
         <div className="lg:col-span-8">
           <div className={tab === "chat" ? "block" : "hidden"}>
             <ChatPanel
+              key={user.user_id}
               token={token}
+              userId={user.user_id}
               city={user.city}
               activeOrderId={activeOrderId}
               onCartUpdate={setCart}
